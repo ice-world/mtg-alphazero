@@ -1,0 +1,274 @@
+"""Shared state, per-opponent, and action feature definitions aligned with EdhFeatures.java."""
+
+from __future__ import annotations
+
+# Indices 0..23 remain identical to V1 for backward compatibility with alphazero_mlp_v1 checkpoints
+STATE_FEATURES: tuple[str, ...] = (
+    "turn_norm",
+    "is_own_turn",
+    "phase_main1",
+    "phase_combat",
+    "phase_main2",
+    "stack_size",
+    "own_life",
+    "min_opp_life",
+    "max_opp_life",
+    "alive_opponents",
+    "own_hand_size",
+    "own_lands_total",
+    "own_lands_untapped",
+    "own_land_played",
+    "own_creatures_cnt",
+    "own_power_total",
+    "own_toughness_total",
+    "own_nonland_noncreature",
+    "opp_creatures_total",
+    "opp_power_total",
+    "max_opp_power",
+    "commander_on_board",
+    "commander_in_command",
+    "own_graveyard_size",
+)
+
+# V3 extended global/self state (28 dims): V1 0..23 + 4 EDH resource/commander/surface globals
+GLOBAL_FEATURES: tuple[str, ...] = STATE_FEATURES + (
+    "own_nonland_mana_untapped",
+    "own_commander_tax_norm",
+    "own_max_cmd_dmg_taken",
+    "surface_code",
+)
+
+# V3 per-opponent visible slot features (3 slots x 16 dims, relative turn order: next, across, prev)
+OPP_FEATURES: tuple[str, ...] = (
+    "is_alive",
+    "rel_seat_pos",
+    "is_active_turn",
+    "opp_life_norm",
+    "opp_hand_size_norm",
+    "opp_lands_total_norm",
+    "opp_lands_untapped_norm",
+    "opp_nonland_mana_untapped",
+    "opp_creatures_cnt_norm",
+    "opp_power_total_norm",
+    "opp_toughness_total_norm",
+    "opp_nonland_noncreature_norm",
+    "opp_commander_on_board",
+    "opp_cmd_dmg_to_me_norm",
+    "my_cmd_dmg_to_opp_norm",
+    "opp_graveyard_size_norm",
+)
+
+ACTION_FEATURES: tuple[str, ...] = (
+    # Indices 0..24 match the legacy 25-param StudyDriver + StudyCombat contract
+    "native",
+    "pass",
+    "land",
+    "creature",
+    "other_permanent",
+    "mana_value",
+    "commander",
+    "equip",
+    "draw",
+    "opponent_turn",
+    "stack",
+    "harm_enemy",
+    "help_own",
+    "threat",
+    "kills",
+    "low_life",
+    "native_combat",
+    "empty_combat",
+    "attacking_power",
+    "attacker_exposure",
+    "unblockable_power",
+    "defender_low_life",
+    "unblockable_lethal",
+    "blocked_power",
+    "blocker_exposure",
+    # Indices 25..31: V1 enriched land color/tapped & spell category features
+    "land_enters_tapped",
+    "land_color_count",
+    "land_fixes_missing_color",
+    "land_matches_hand_pips",
+    "spell_is_instant_or_sorcery",
+    "spell_is_ramp_or_mana",
+    "surface_is_combat",
+    # Indices 32..39: V3 activated/sacrifice/mass/counterspell/threat/de-delegation features
+    "is_activated_ability",
+    "has_sacrifice_cost",
+    "sac_is_token_or_dying_blocker",
+    "is_board_wipe_or_mass_effect",
+    "is_counterspell",
+    "land_enters_tapped_conditional",
+    "target_owner_is_threat_leader",
+    "avoidable_delegate",
+    # Indices 40..43: V4 extensions (combat: tactical plan/lethal; priority: stack high-threat / targets-self-or-wipe)
+    "target_is_graveyard_or_exile",
+    "x_cost_norm",
+    "is_tactical_combat_plan",
+    "combat_kills_or_lethal_bonus",
+)
+
+# V4+Text visible card entity features (up to MAX_ENTITIES=24 player-visible entities x 52 dims; zero card IDs):
+#   0..19: core card/zone/combat attributes
+#  20..35: Forge live rule-AST ability semantics (static, triggers, effects)
+#  36..51: frozen universal MTG Oracle-text SVD-16 semantic embedding
+ENTITY_FEATURES: tuple[str, ...] = (
+    # 0..19: core attributes
+    "ent_owner_self",
+    "ent_owner_opp1",
+    "ent_owner_opp2",
+    "ent_owner_opp3",
+    "ent_zone_battlefield",
+    "ent_zone_own_hand",
+    "ent_zone_stack",
+    "ent_zone_other",
+    "ent_is_commander",
+    "ent_cmc_norm",
+    "ent_power_norm",
+    "ent_toughness_norm",
+    "ent_is_creature",
+    "ent_is_noncreature_perm",
+    "ent_is_tapped_or_sick",
+    "ent_has_evasion",
+    "ent_has_combat_keyword",
+    "ent_is_mana_or_activated",
+    "ent_is_in_combat",
+    "ent_is_graveyard_or_library",
+    # 20..35: Forge live rule-AST ability semantics
+    "ast_static_lord_or_buff",
+    "ast_static_tax_or_cost",
+    "ast_extra_combat_or_turn",
+    "ast_trig_etb",
+    "ast_trig_death_or_sac",
+    "ast_trig_attack_or_dmg",
+    "ast_trig_cast_or_land",
+    "ast_eff_draw_or_filter",
+    "ast_eff_tutor",
+    "ast_eff_removal_or_wipe",
+    "ast_eff_ramp_or_mana",
+    "ast_eff_token_or_copy",
+    "ast_eff_reanimate_or_gy",
+    "ast_eff_pump_or_equip",
+    "ast_eff_counter_or_protect",
+    "ast_eff_drain_or_haste_flash",
+    # 36..51: frozen universal Oracle-text SVD-16 embedding
+    *(f"oracle_svd_{i}" for i in range(16)),
+)
+
+STATE_DIM = len(STATE_FEATURES)
+GLOBAL_DIM = len(GLOBAL_FEATURES)
+OPP_SLOTS = 3
+OPP_DIM = len(OPP_FEATURES)
+MAX_ENTITIES = 24
+ENTITY_DIM = len(ENTITY_FEATURES)
+TEXT_EMB_DIM = 16
+ACTION_DIM = len(ACTION_FEATURES)
+V3_ACTION_DIM = 40
+V1_ACTION_DIM = 32
+LEGACY_ACTION_DIM = 25
+
+assert STATE_DIM == 24
+assert GLOBAL_DIM == 28
+assert OPP_DIM == 16
+assert ENTITY_DIM == 52
+assert ACTION_DIM == 44
+
+# ---- V5 Schema: Entity Transformer (64x80) + AlphaStar Autoregressive Pointer (56) + Cardsformer Aux (8) ----
+# Strictly player-visible state ONLY (zero opponent hidden-hand or unknown library order leakage).
+
+V5_GLOBAL_FEATURES: tuple[str, ...] = GLOBAL_FEATURES + (
+    # 28..31: Dungeon / Initiative public tracking
+    "own_dungeons_completed_norm",
+    "own_in_last_room",
+    "own_ventured_this_turn",
+    "own_has_initiative",
+    # 32..35: Monarch / Poison / Storm / Alternate-Win cast tracking
+    "own_is_monarch",
+    "own_poison_norm",
+    "turn_spells_cast_norm",
+    "own_approach_cast_before",
+    # 36..39: True mana availability / floating mana / free-counter readiness / Room unlocked doors
+    "own_true_avail_mana_norm",
+    "own_floating_mana_norm",
+    "own_free_counter_ready",
+    "own_unlocked_rooms_norm",
+    # 40..43: Known top-of-library count & Autoregressive pointer step context
+    "own_known_top_cards_norm",
+    "ar_step_norm",
+    "ar_remaining_slots_norm",
+    "ar_budget_remaining_norm",
+)
+
+V5_OPP_FEATURES: tuple[str, ...] = OPP_FEATURES + (
+    "opp_has_initiative",
+    "opp_is_monarch",
+    "opp_poison_norm",
+    "opp_dungeons_completed_norm",
+)
+
+V5_TEXT_EMB_DIM = 32
+V5_MAX_ENTITIES = 64
+
+V5_ENTITY_FEATURES: tuple[str, ...] = (
+    # 0..19: core attributes (identical index layout to V4)
+    *ENTITY_FEATURES[:20],
+    # 20..23: V5 Battle/Room/Autoregressive-selection/Known-top-library core attributes
+    "ent_is_battle_or_room",
+    "ent_defense_or_unlocked_norm",
+    "ent_is_selected_in_ar",
+    "ent_is_known_top_lib",
+    # 24..39: original 16 Forge live rule-AST ability channels
+    *ENTITY_FEATURES[20:36],
+    # 40..47: 8 new V5 Forge rule-AST mechanic channels
+    "ast_cost_reduction_or_alt_free",
+    "ast_stax_rule_of_law_or_hate",
+    "ast_redirect_or_copy_spell",
+    "ast_blink_or_flicker",
+    "ast_venture_or_initiative",
+    "ast_miracle_or_topdeck",
+    "ast_extra_turn_lose_risk",
+    "ast_combo_untap_or_mana_mult",
+    # 48..79: 32-dim Hybrid Oracle-text semantic embedding (MiniLM/BGE PCA-32 int8 + TF-IDF SVD-32 fallback)
+    *(f"oracle_v5_{i}" for i in range(V5_TEXT_EMB_DIM)),
+)
+
+V5_ACTION_FEATURES: tuple[str, ...] = ACTION_FEATURES + (
+    # 44..55: V5 alt-cost, free-cast, costly-mana, multi-target/mode, battle, hold-priority, pointer & extra costs
+    "is_alt_cost",
+    "is_free_cast",
+    "is_costly_mana_ability",
+    "is_multi_target_or_x_target",
+    "is_multi_mode_or_spree",
+    "is_battle_attack",
+    "is_hold_priority_own_stack",
+    "pointer_is_stop_or_confirm",
+    "pointer_step_norm",
+    "extra_cost_exile_hand",
+    "extra_cost_discard_or_gy",
+    "extra_cost_life_norm",
+)
+
+V5_AUX_DELTA_FEATURES: tuple[str, ...] = (
+    "delta_own_life",
+    "delta_opp_life_sum",
+    "delta_own_power",
+    "delta_opp_power",
+    "delta_own_hand",
+    "delta_own_gy",
+    "delta_own_mana",
+    "delta_stack_size",
+)
+
+V5_GLOBAL_DIM = len(V5_GLOBAL_FEATURES)
+V5_OPP_DIM = len(V5_OPP_FEATURES)
+V5_ENTITY_DIM = len(V5_ENTITY_FEATURES)
+V5_ACTION_DIM = len(V5_ACTION_FEATURES)
+V5_AUX_DELTA_DIM = len(V5_AUX_DELTA_FEATURES)
+
+assert V5_GLOBAL_DIM == 44
+assert V5_OPP_DIM == 20
+assert V5_ENTITY_DIM == 80
+assert V5_ACTION_DIM == 56
+assert V5_AUX_DELTA_DIM == 8
+

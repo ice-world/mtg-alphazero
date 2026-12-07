@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+dist/
+build/
+
+# Java / Forge runtime build artifacts
+.runtime/
+.build/
+java/classes/
+java/generated/
+java/java.args
+*.class
+*.jar
+
+# Experiment runs, replay data, large checkpoints & logs
+runs/
+data/
+logs/
+*.log
+*.jsonl
+*.jsonl.gz
+*.pt
+*.pth
+*.onnx
+*.onnx.data
+*.safetensors
+*.zst
+*.tar.gz
+*.tar.bz2
+*.zip
+
+# Keep lightweight frozen baseline JSON checkpoints
+!checkpoints/*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

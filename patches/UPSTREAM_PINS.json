@@ -1,0 +1,14 @@
+{
+  "forge": {
+    "repo": "https://github.com/Tyrathalis/forge.git",
+    "branch": "master",
+    "commit": "68168fb214ec47aeffe0f33883f14377a2a7b815",
+    "patch": "patches/forge-edh.patch"
+  },
+  "anvil": {
+    "repo": "https://github.com/Tyrathalis/anvil.git",
+    "branch": "main",
+    "commit": "a112f35e609de04e3528efcc6eb632eb784a5b12",
+    "patch": "patches/anvil-edh.patch"
+  }
+}

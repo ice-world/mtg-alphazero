@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mtg-alphazero"
+version = "0.2.0"
+description = "Open-source AlphaZero + Open-Loop Gumbel MCTS + Entity Transformer framework for Magic: The Gathering across any format on Forge"
+readme = "README.md"
+license = {text = "GPL-3.0-or-later"}
+requires-python = ">=3.10"
+keywords = [
+    "magic-the-gathering",
+    "mtg",
+    "alphazero",
+    "mcts",
+    "reinforcement-learning",
+    "commander",
+    "edh",
+    "forge",
+    "pytorch",
+    "onnx",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Java",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Games/Entertainment :: Turn Based Strategy",
+]
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+onnx = [
+    "onnx>=1.16",
+    "onnxruntime>=1.20",
+    "onnxscript>=0.1",
+]
+dense-text = [
+    "sentence-transformers>=3.0",
+]
+dev = [
+    "pytest>=8.0",
+    "nbformat>=5.10",
+    "matplotlib>=3.8",
+]
+
+[project.scripts]
+mtg-alphazero = "mtg_alphazero.cli:main"
+mtg-az = "mtg_alphazero.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,324 @@
+diff --git a/anvil/bridge/harness/__main__.py b/anvil/bridge/harness/__main__.py
+index 89844ac..2d3c949 100644
+--- a/anvil/bridge/harness/__main__.py
++++ b/anvil/bridge/harness/__main__.py
+@@ -11,7 +11,7 @@ def main() -> None:
+ 
+     la = sub.add_parser("launch")
+     group = la.add_mutually_exclusive_group(required=True)
+-    group.add_argument("--decks", nargs=2, default=None)
++    group.add_argument("--decks", nargs="+", default=None, help="two or four fixed decks in seat order")
+     group.add_argument(
+         "--pool", action="store_true", help="deck pairs scheduled over the latest pool manifest"
+     )
+diff --git a/anvil/bridge/harness/orchestrator.py b/anvil/bridge/harness/orchestrator.py
+index d2cd18f..5b03366 100644
+--- a/anvil/bridge/harness/orchestrator.py
++++ b/anvil/bridge/harness/orchestrator.py
+@@ -258,7 +258,9 @@ class Run:
+         m = self.manifest
+         if m.get("pairs_file"):
+             return ["-pairs", str(self.dir / m["pairs_file"]), "-gpp", str(m["games_per_pair"])]
+-        return ["-d", m["decks"][0], m["decks"][1]]
++        if len(m["decks"]) not in (2, 4):
++            raise ValueError("a fixed table needs two or four decks")
++        return ["-d", *m["decks"]]
+ 
+     def _verify_jar(self) -> Path:
+         jar = Path(self.manifest["jar"])
+diff --git a/anvil/bridge/server.py b/anvil/bridge/server.py
+index a25824b..a439bad 100644
+--- a/anvil/bridge/server.py
++++ b/anvil/bridge/server.py
+@@ -404,6 +404,7 @@ class ModelBackend:
+         target_mask: bool = True,
+         prune_unfit: bool = False,
+         slow_ask_s: float = SLOW_ASK_S,
++        priority_explore: float = 0.0,
+     ):
+         import torch
+ 
+@@ -414,6 +415,7 @@ class ModelBackend:
+         self.torch = torch
+         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+         cfg = ckpt["config"]
++        self.n_players = cfg.get("n_players", 2)
+         check_player_target_convention(cfg, str(ckpt_path))
+         # sa_vocab_size absent = pre-D2 host-level checkpoint: the model has
+         # no SA descriptor and answers host_level=True (Java runs the full
+@@ -456,9 +458,13 @@ class ModelBackend:
+             k.startswith(("sched_", "assemble.sched_")) for k in ckpt["model"]
+         )
+         self.net = build_net(
+-            cfg["embed"], cfg["pool_manifest"], len(default_methods()), n_sa=self.n_sa
++            cfg["embed"], cfg["pool_manifest"], len(default_methods()), n_sa=self.n_sa,
++            n_players=cfg.get("n_players", 2),
+         ).to(device)
+         self.net.load_compat(ckpt["model"])
++        if not 0 <= priority_explore < 1:
++            raise ValueError("--priority-explore must be in [0, 1)")
++        self.net.priority_explore = priority_explore
+         self.net.eval()
+         abil_stem = None
+         if self.has_surf:
+@@ -570,6 +576,7 @@ class ModelBackend:
+                         "step": ckpt.get("step"),
+                         "pass_delta": pass_delta,
+                         "temperature": temperature,
++                        "priority_explore": priority_explore,
+                     }
+                 )
+                 + "\n"
+@@ -611,8 +618,7 @@ class ModelBackend:
+             "p": 0, "t": 1, "s": 0, "m": "chooseSpellAbilityToPlay",
+             "obs": {
+                 "glob": {"turn": 1, "ph": "MAIN1", "ap": 0},
+-                "players": [{"life": 40, "hand": 7, "lib": 92, "lands": 0},
+-                            {"life": 40, "hand": 7, "lib": 92, "lands": 0}],
++                "players": [{"life": 40, "hand": 7, "lib": 92, "lands": 0} for _ in range(self.n_players)],
+                 # one visible entity: a zero-entity window has no entity
+                 # axis for the trunk's gathers (setStorage on size 0)
+                 "ents": [{"e": 1, "n": "Plains", "z": "hand", "c": 0}],
+@@ -623,7 +629,7 @@ class ModelBackend:
+         from anvil.store.trajectories import OBS_SCHEMA_VERSION as _SV
+ 
+         header = {"k": "game", "sv": _SV, "g": -1, "seed": 0, "fmt": "Commander",
+-                  "players": [{"name": "warmup-0"}, {"name": "warmup-1"}]}
++                  "players": [{"name": f"warmup-{i}"} for i in range(self.n_players)]}
+         t0 = time.monotonic()
+         try:
+             ex, _aux = self.feat.example(dec, header, "priority")
+@@ -1369,6 +1375,8 @@ def main() -> None:
+     ap.add_argument(
+         "--temperature", type=float, default=1.0, help="sampling temperature (with --sample)"
+     )
++    ap.add_argument("--priority-explore", type=float, default=0.0,
++                    help="sample this fraction from the non-pass priority candidates uniformly")
+     ap.add_argument(
+         "--serve-init-pay", action="store_true",
+         help="advertise the pay tag on a checkpoint WITHOUT a pay_fit record (the ablation arm; never a read's default)",
+@@ -1531,6 +1539,7 @@ def main() -> None:
+     if args.mode == "model":
+         # one serve regime for --ckpt and every --seat-ckpt backend
+         serve_kw = dict(
++            priority_explore=args.priority_explore,
+             temperature=args.temperature,
+             pay_bar=args.pay_bar,
+             pay_gate=args.pay_gate,
+diff --git a/anvil/policy/model.py b/anvil/policy/model.py
+index 248d06b..675b586 100644
+--- a/anvil/policy/model.py
++++ b/anvil/policy/model.py
+@@ -954,6 +954,9 @@ class AnvilNet(nn.Module):
+             return pick
+ 
+         logits = self._pointer_logits(state, ent_out, batch, pass_delta=pass_delta)
++        if noise is not None and getattr(self, "priority_explore", 0.0):
++            from anvil.policy.sampling import exploration_logits
++            logits = exploration_logits(logits, batch["task"], self.priority_explore, temperature)
+         choice = cat_pick(logits, noise and noise["choice"], "choice")
+ 
+         rows_src = batch["cand_rows"].gather(1, choice.unsqueeze(1)).clamp(min=0)
+diff --git a/anvil/policy/sampling.py b/anvil/policy/sampling.py
+index b9ba14c..2ff8108 100644
+--- a/anvil/policy/sampling.py
++++ b/anvil/policy/sampling.py
+@@ -19,7 +19,24 @@ import numpy as np
+ import torch
+ 
+ from anvil.bridge.harness.seeds import GOLDEN, MASK, splitmix64
+-from anvil.training.dataset import COMBAT_COUNT_MAX, T_MAX, X_CLASSES
++from anvil.training.dataset import COMBAT_COUNT_MAX, TASKS, T_MAX, X_CLASSES
++
++
++def exploration_logits(logits, tasks, fraction: float, temperature: float):
++    """Behavior-only mixture with uniform unmasked alternatives to PASS."""
++    if not fraction or logits.shape[1] < 2:
++        return logits
++    if not 0 < fraction < 1 or temperature <= 0:
++        raise ValueError("priority exploration requires 0 < fraction < 1 and positive temperature")
++    valid = logits > -1e8
++    alternatives = valid.clone()
++    alternatives[:, 0] = False
++    count = alternatives.sum(1, keepdim=True)
++    log_policy = torch.log_softmax(logits.float() / temperature, dim=1)
++    log_explore = (np.log(fraction) - count.clamp_min(1).float().log()).masked_fill(~alternatives, -torch.inf)
++    mixed = temperature * torch.logaddexp(log_policy + np.log1p(-fraction), log_explore)
++    active = (tasks == TASKS["priority"]).unsqueeze(1) & (count > 0)
++    return torch.where(active, mixed.masked_fill(~valid, -1e9), logits.float())
+ 
+ # heads sampled per task; draw order within a task is FIXED (determinism)
+ _TASK_HEADS = {
+diff --git a/anvil/training/rl.py b/anvil/training/rl.py
+index 470780d..ad863ca 100644
+--- a/anvil/training/rl.py
++++ b/anvil/training/rl.py
+@@ -616,26 +616,27 @@ def game_trajectories(
+                 ex["_plan_turn"] = dec.get("t", 0)
+                 ex["_plan_axes"] = _plan_axes(dec["obs"], dec["p"])
+             if sched:
+-                # M10 v2 (m10-build-spec §4): loader-private marks for the
+-                # target annotation pass + the discrete-carry conditioning,
+-                # read VERBATIM from the mu record (bit-exact by construction)
+-                from anvil.training.sched_targets import sched_cond_tensors
+-
++                # Loader-private marks for the optional schedule objective.
+                 ex["_sched_turn"] = dec.get("t", 0)
+                 ex["_dec_idx"] = len(prior)
+                 ex["_task_name"] = rec["task"]
+                 ex["_aux"] = aux
+-                if rec.get("sched", {}).get("slots"):
++            if behavior_sched := rec.get("sched"):
++                # Replay the actor's observed conditioning even when the learner
++                # uses only the terminal game objective.
++                from anvil.training.sched_targets import sched_cond_tensors
++
++                if behavior_sched.get("slots"):
+                     # conditioning = the FED part only; a pure-emission row
+                     # (emit=1, nothing fed) matches serve's no-conditioning
+                     # emission semantics
+-                    ex.update(sched_cond_tensors(rec["sched"], aux["row_of"]))
+-                    mark = rec["sched"].get("mark")
++                    ex.update(sched_cond_tensors(behavior_sched, aux["row_of"]))
++                    mark = behavior_sched.get("mark")
+                     if mark is not None and mark < ex["cand_rows"].shape[0]:
+                         pm = torch.zeros(ex["cand_rows"].shape[0])
+                         pm[mark] = 1.0
+                         ex["cand_paymark"] = pm  # serve-verbatim, loader parity
+-                allow = rec.get("sched", {}).get("allow")
++                allow = behavior_sched.get("allow")
+                 if allow is not None:
+                     # ADR-0094 binding execution: the answerable set serve
+                     # masked (land-first / forced NEXT / hold) — the logits
+@@ -957,6 +958,7 @@ class RlTrajectories(torch.utils.data.IterableDataset):
+                         # sampled under older checkpoints)
+                         "mu_step": mu_step,
+                         "mu_tau": mu_tau,
++                        "mu_explore": (st.mu_meta or {}).get("priority_explore", 0.0),
+                         "rej": torch.tensor(rej, dtype=torch.float32),
+                         "mu_logp": torch.tensor([r["logp"] for _, r in exs], dtype=torch.float32),
+                     }
+@@ -1563,14 +1565,15 @@ def main() -> None:
+     check_player_target_convention(cfg, args.ckpt)
+     methods = default_methods()
+     n_sa = cfg.get("sa_vocab_size", 0)
+-    net = build_net(cfg["embed"], cfg["pool_manifest"], len(methods), n_sa=n_sa).to(dev)
++    n_players = cfg.get("n_players", 2)
++    net = build_net(cfg["embed"], cfg["pool_manifest"], len(methods), n_sa=n_sa, n_players=n_players).to(dev)
+     net.load_compat(ckpt["model"])
+     net.train()
+     if args.value_stopgrad_trunk:
+         # ADR-0119 rung 2: the value head alone chases outcomes (model.py)
+         net.value_stopgrad = True
+         print("[rl] value stop-grad at the trunk: every value-side term trains the head only")
+-    ref = build_net(cfg["embed"], cfg["pool_manifest"], len(methods), n_sa=n_sa).to(dev)
++    ref = build_net(cfg["embed"], cfg["pool_manifest"], len(methods), n_sa=n_sa, n_players=n_players).to(dev)
+     ref_ckpt = (
+         torch.load(args.ref_ckpt, map_location="cpu", weights_only=False) if args.ref_ckpt else ckpt
+     )
+@@ -1579,7 +1582,7 @@ def main() -> None:
+     critic = None
+     if args.critic_ckpt:
+         critic_ck = torch.load(args.critic_ckpt, map_location="cpu", weights_only=False)
+-        critic = build_net(cfg["embed"], cfg["pool_manifest"], len(methods), n_sa=n_sa).to(dev)
++        critic = build_net(cfg["embed"], cfg["pool_manifest"], len(methods), n_sa=n_sa, n_players=n_players).to(dev)
+         critic.load_compat(critic_ck["model"])
+         critic.eval()
+         critic.requires_grad_(False)
+@@ -2121,6 +2124,10 @@ def main() -> None:
+                 plan_pass0(ref, head, dev)
+             n_head = head[0]["label"].shape[0]
+             ((seg, fwd),) = forward_segments(ref, head, grad=False)
++            if item.get("mu_explore"):
++                from anvil.policy.sampling import exploration_logits
++                fwd["policy_logits"] = exploration_logits(fwd["policy_logits"], seg["task"],
++                    float(item["mu_explore"]), float(item["mu_tau"]))
+             lp_ref = composite_logp(fwd, seg, temperature=float(item.get("mu_tau", 1.0)))[
+                 "logp"
+             ].cpu()
+diff --git a/anvil/training/train.py b/anvil/training/train.py
+index 14b5171..4880240 100644
+--- a/anvil/training/train.py
++++ b/anvil/training/train.py
+@@ -35,7 +35,7 @@ from anvil.training.dataset import PriorityWindows, collate, default_methods, de
+ REPO = Path(__file__).parents[1]
+ 
+ 
+-def build_net(embedding_stem: str, pool_manifest: str, n_methods: int, n_sa: int = 0) -> AnvilNet:
++def build_net(embedding_stem: str, pool_manifest: str, n_methods: int, n_sa: int = 0, *, n_players: int = 2) -> AnvilNet:
+     """n_sa: SA-string vocab size (M2 D2 SA-level candidates); 0 rebuilds the
+     M1 host-level architecture so pre-D2 checkpoints keep loading (the server
+     reads it from ckpt config's sa_vocab_size, absent = 0)."""
+@@ -46,7 +46,7 @@ def build_net(embedding_stem: str, pool_manifest: str, n_methods: int, n_sa: int
+         CardEncoder(embedding_stem, feats),
+         n_entity_features=len(ENTITY_FEATURES),
+         n_global=len(GLOBAL_FEATURES),
+-        n_players=2,
++        n_players=n_players,
+         n_player_features=len(PLAYER_FEATURES),
+         n_methods=n_methods,
+         history_k=HISTORY_K,
+diff --git a/tests/test_rl.py b/tests/test_rl.py
+index 7748868..10398cc 100644
+--- a/tests/test_rl.py
++++ b/tests/test_rl.py
+@@ -1,13 +1,37 @@
+ """V-trace target math + ADR-0017 guard/hinge units (M2 D6) — pure unit
+ tests, no local data needed."""
+ 
++from types import SimpleNamespace
++
+ import pytest
+ import torch
+ 
+-from anvil.training.rl import entropy_hinge, vtrace_targets
++from anvil.training.rl import entropy_hinge, game_trajectories, vtrace_targets
+ from anvil.training.selfplay import guard_flags
+ 
+ 
++def test_terminal_only_replay_restores_sampled_seat_conditioning():
++    # A seat can have used a schedule in play without training a schedule objective.
++    decision = {"s": 31, "p": 3, "obs": {}, "_pos": 0}
++    record = {"task": "priority", "c": 0, "sched": {"slots": [[24, 8]], "st": "n", "allow": [0]}}
++    frame = SimpleNamespace(header={"players": [{}, {}, {}, {}]}, decisions=[decision])
++    store = SimpleNamespace(mu_for_game=lambda g: {31: record}, game=lambda g: frame,
++                            outcomes={0: {"status": "won"}}, winner_seat=lambda g: 3)
++
++    def example(wire, header, task):
++        return {"entities": torch.zeros(1, 1), "players": torch.zeros(4, 1),
++                "cand_rows": torch.tensor([-1, 0])}, {"row_of": {24: 0}}
++
++    trajectories, reason = game_trajectories(store, SimpleNamespace(example=example), 0)
++    assert reason is None
++    (seat, items, reward, _, _), = trajectories
++    assert (seat, reward) == (3, 1.0)
++    ex, _ = items[0]
++    assert ex["sched_mask"].sum() == 1
++    assert (ex["sched_rows"][0].item(), ex["sched_sa"][0].item()) == (0, 8)
++    assert ex["cand_allow"].tolist() == [True, False]
++
++
+ def test_on_policy_reduces_to_monte_carlo():
+     """rho == c == 1, gamma 1, terminal-only reward: vs telescopes to the
+     return at every step; advantage sign follows (return - V)."""
+@@ -678,3 +702,20 @@ def test_backfill_live_baseline_needs_the_recorded_figure(tmp_path):
+     assert "not backfilled" in _backfill_live_baseline(missing, "other", tmp_path)
+     assert "live_casts_per_game" not in missing["baseline"]
+     assert _backfill_live_baseline({}, "run", tmp_path) is None  # no baseline yet: the first iteration records both
++
++
++def test_priority_exploration_records_the_mixture_for_real_choices():
++    import torch
++    from anvil.policy.sampling import exploration_logits
++    from anvil.training.dataset import TASKS
++
++    logits = torch.tensor([[1000., -20., -30., -1e9], [2., -1e9, -1e9, -1e9],
++                           [1., 2., 3., -1e9], [0., 1., 2., -1e9]])
++    tasks = torch.tensor([TASKS["priority"], TASKS["priority"], TASKS["mull_keep"], TASKS["priority"]])
++    z = exploration_logits(logits, tasks, 0.2, 1.5)
++    policy = (logits / 1.5).softmax(1)
++    mixture = (z / 1.5).softmax(1)
++    expected = 0.8 * policy[[0, 3]] + torch.tensor([0., 0.1, 0.1, 0.])
++    torch.testing.assert_close(mixture[[0, 3]], expected)
++    torch.testing.assert_close(mixture[1:3], policy[1:3])
++    assert torch.equal(logits, exploration_logits(logits, tasks, 0., 1.5))

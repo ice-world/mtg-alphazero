@@ -1,0 +1,97 @@
+diff --git a/forge-ai/src/main/java/forge/ai/anvil/PlayerControllerAnvil.java b/forge-ai/src/main/java/forge/ai/anvil/PlayerControllerAnvil.java
+index b5410804..80410c05 100644
+--- a/forge-ai/src/main/java/forge/ai/anvil/PlayerControllerAnvil.java
++++ b/forge-ai/src/main/java/forge/ai/anvil/PlayerControllerAnvil.java
+@@ -263,6 +263,25 @@ public class PlayerControllerAnvil extends CensusPlayerController {
+ 
+     @Override
+     public List<SpellAbility> chooseSpellAbilityToPlay() {
++        if (Boolean.getBoolean("anvil.benchmark.log") && player.getName().contains("GodoHelm")) {
++            Card godo = null;
++            Card helm = null;
++            for (Card card : player.getCardsIn(forge.game.zone.ZoneType.Battlefield)) {
++                if (!card.isToken() && card.getName().equals("Godo, Bandit Warlord")) godo = card;
++                if (card.getName().equals("Helm of the Host")) helm = card;
++            }
++            if (godo != null && helm != null) {
++                boolean available = false;
++                for (SpellAbility orig : helm.getSpellAbilities()) {
++                    if (orig.isEquip() && !godo.isEquippedBy(helm)) {
++                        SpellAbility equip = orig.copy(player);
++                        available |= equip.canPlay() && equip.canTarget(godo)
++                                && forge.ai.ComputerUtilCost.canPayCost(equip, player, false);
++                    }
++                }
++                System.out.println("PROBE both equipAvailable=" + available + " attached=" + godo.isEquippedBy(helm));
++            }
++        }
+         // Evening 5: a mainline surface arm lives until the seat's next
+         // QUIESCENT priority window — the copy's leaf, the bound the sub row's
+         // ordinal was counted to (a cast spell's entity choices fire at
+diff --git a/forge-gui-desktop/src/main/java/forge/view/AnvilRun.java b/forge-gui-desktop/src/main/java/forge/view/AnvilRun.java
+index 8e48b921..edfd7a2a 100644
+--- a/forge-gui-desktop/src/main/java/forge/view/AnvilRun.java
++++ b/forge-gui-desktop/src/main/java/forge/view/AnvilRun.java
+@@ -140,7 +140,8 @@ public final class AnvilRun {
+             dumpAbilities(params.get("abilities").get(0), params.get("abilities").get(1));
+             return;
+         }
+-        boolean fixedPair = params != null && params.containsKey("d") && params.get("d").size() == 2;
++        boolean fixedPair = params != null && params.containsKey("d")
++                && (params.get("d").size() == 2 || params.get("d").size() == 4);
+         boolean pairFile = params != null && params.containsKey("pairs");
+         if (params == null || (fixedPair == pairFile && !params.containsKey("replay"))) {
+             System.out.println("Syntax: forge anvil (-d <deck1> <deck2> | -pairs <file> [-gpp <n>]) [-f <format>] "
+@@ -885,7 +886,7 @@ public final class AnvilRun {
+         int gamesPerPair = params.containsKey("gpp")
+                 ? Integer.parseInt(params.get("gpp").get(0)) : 5;
+         if (fixedPair) {
+-            pairNames.add(new String[] { params.get("d").get(0), params.get("d").get(1) });
++            pairNames.add(params.get("d").toArray(new String[0]));
+             gamesPerPair = Integer.MAX_VALUE;
+         } else if (params.containsKey("pairs")) {
+             try {
+@@ -1082,7 +1083,7 @@ public final class AnvilRun {
+                 List<Deck> decks = new ArrayList<>();
+                 for (String deckName : pair) {
+                     Deck d = deckCache.computeIfAbsent(deckName,
+-                            n -> SimulateMatch.deckFromCommandLineParameter(n, type));
++                            n -> SimulateMatch.deckFromCommandLineParameter(n, type, System.getProperty("anvil.deckdir")));
+                     if (d == null) {
+                         System.err.println("FATAL: could not load deck: " + deckName);
+                         System.exit(2);
+@@ -1228,6 +1229,11 @@ public final class AnvilRun {
+                     replay.finish("never_fired"); // the window never came (game over / drift)
+                 }
+                 long wallMs = System.currentTimeMillis() - gameT0;
++                if (Boolean.getBoolean("anvil.benchmark.log")) {
++                    List<forge.game.GameLogEntry> entries = game.getGameLog().getLogEntries(null);
++                    java.util.Collections.reverse(entries);
++                    entries.forEach(System.out::println);
++                }
+                 final int uw = uniqueWinner(game);
+                 String winner = uw >= 0 ? game.getRegisteredPlayers().get(uw).getName() : null;
+                 int turns = game.getOutcome() != null ? game.getOutcome().getLastTurnNumber() : -1;
+@@ -1264,8 +1270,8 @@ public final class AnvilRun {
+                             + ",\"windows\":" + game.getAnvilPriorityGrants()
+                             + ",\"first\":" + game.getRegisteredPlayers().indexOf(game.getStartingPlayer())
+                             + tapeRow(bridge)
+-                            + ",\"decks\":[\"" + jstr(pair[0]) + "\",\"" + jstr(pair[1]) + "\"]"
+-                            + ",\"profiles\":[\"" + jstr(seatProfiles[0]) + "\",\"" + jstr(seatProfiles[1]) + "\"]"
++                            + ",\"decks\":" + jsonStrings(pair)
++                            + ",\"profiles\":" + jsonStrings(seatProfiles)
+                             + (mcMode == null ? "" : ",\"mc\":{\"mode\":\"" + mcMode + "\",\"seats\":"
+                                     + new java.util.TreeSet<>(mcSeats) + ",\"props\":\"" + jstr(mcPropsText) + "\"}")
+                             + "}");
+@@ -1313,6 +1319,11 @@ public final class AnvilRun {
+     // literal newlines ("Choose one —\n• ..."), which split labels rows
+     // into unparseable fragments (caught live in the M8 D1 probe; the
+     // M7 act_first path had the same latent hole).
++    private static String jsonStrings(String[] values) {
++        return java.util.Arrays.stream(values).map(v -> "\"" + jstr(v) + "\"")
++                .collect(java.util.stream.Collectors.joining(",", "[", "]"));
++    }
++
+     private static String jstr(String s) {
+         StringBuilder b = new StringBuilder(s.length() + 8);
+         for (int i = 0; i < s.length(); i++) {

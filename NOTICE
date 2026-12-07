@@ -1,0 +1,40 @@
+mtg-alphazero
+Copyright (c) 2026 mtg-alphazero contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version. See the LICENSE file for details.
+
+========================================================================
+Third-Party & Upstream Attributions
+========================================================================
+
+1. Forge (Card-Forge/forge)
+   License: GNU General Public License v3.0 (GPL-3.0)
+   Upstream: https://github.com/Card-Forge/forge
+   The complete Magic: The Gathering rules engine and card database used
+   at runtime via Maven build.
+
+2. Tyrathalis/forge & Tyrathalis/anvil
+   Upstream: https://github.com/Tyrathalis/forge
+             https://github.com/Tyrathalis/anvil
+   Headless Forge Anvil bridge and deterministic simulation harness upon
+   which our Java AlphaZero-MCTS overlay builds.
+
+3. PyTorch, NumPy, and ONNX Runtime
+   Used for neural network training, numerical parity verification, and
+   high-throughput C++ inference inside the Forge JVM.
+
+========================================================================
+Wizards of the Coast Fan Content Policy Notice
+========================================================================
+
+mtg-alphazero is unofficial Fan Content permitted under the Wizards of
+the Coast Fan Content Policy. Not approved/endorsed by Wizards. Portions
+of the materials used are property of Wizards of the Coast.
+©Wizards of the Coast LLC.
+
+Card names and decklists are referenced solely for open-source AI
+research and simulation. No proprietary card artwork is bundled in this
+repository.

@@ -35,6 +35,9 @@ public final class V5TacticalTeacher {
     /** Classify whether a SpellAbility is predominantly harmful to its target. */
     public static boolean isHarmfulAbility(SpellAbility sa) {
         if (sa == null) return false;
+        if (EdhFeatures.isDebuffAura(sa.getHostCard(), sa)) {
+            return true;
+        }
         for (SpellAbility part = sa; part != null; part = part.getSubAbility()) {
             String api = part.getApi() != null ? part.getApi().name() : "";
             if ("Destroy".equals(api) || "Exile".equals(api) || "DealDamage".equals(api)

@@ -33,6 +33,9 @@ from .features import (
     V5_GLOBAL_DIM,
     V5_MAX_ENTITIES,
     V5_OPP_DIM,
+    V7_BELIEF_DIM,
+    V8_BELIEF_DIM,
+    V8_OPP_DIM,
 )
 
 SURFACE_TO_ID: dict[str, int] = {
@@ -54,7 +57,7 @@ SURFACE_TO_ID: dict[str, int] = {
 @dataclass(slots=True)
 class ReplaySample:
     state: np.ndarray        # [GLOBAL_DIM=28 or V5_GLOBAL_DIM=44] float32
-    opponents: np.ndarray    # [OPP_SLOTS=3, OPP_DIM=16 or V5_OPP_DIM=20] float32
+    opponents: np.ndarray    # [OPP_SLOTS=3, OPP_DIM=16, V5_OPP_DIM=20, or V8_OPP_DIM=26] float32
     seat_alive: np.ndarray   # [4] float32
     actions: np.ndarray      # [A, ACTION_DIM=44 or V5_ACTION_DIM=56] float16/float32 (upcast in collate)
     offsets: np.ndarray      # [A] float32
@@ -75,7 +78,7 @@ class ReplaySample:
     target_entities: np.ndarray | None = None # [A] int16/int64 (-1 if untargeted, 0..E-1 entity slot)
     state_delta: np.ndarray | None = None     # [8] float32 Cardsformer post-action state delta (V5)
     ar_steps: list[dict[str, Any]] | None = None  # Extra autoregressive pointer steps 1..T (V5)
-    is_v5: bool = False      # True when encoded with V5 schema (44/20/64x80/56)
+    is_v5: bool = False      # True when encoded with V5/V8 schema (44/20or26/64x80/56)
     game_key: str = ""       # Globally unique game identifier for leak-free train/val split
     turn: int = 1            # Game turn number (for time-dependent value label smoothing)
     sample_weight: float = 1.0  # Per-game-seat & recency balanced weight (normalized to mean 1.0)
@@ -84,6 +87,13 @@ class ReplaySample:
     seat_key: str = ""             # Unique (game_key, seat) key for per-game sparse value subsampling
     value_active: bool = True      # Dynamically masked per epoch when max_value_steps_per_game > 0
     val_eligible: bool = True      # False for Stage 0 anchor games mixed into Stage 1+ so val stays 100% online
+    td_next_v: float = 0.0         # V6 N-step TD bootstrap value target in [-1, 1]
+    has_td_next: bool = False      # True once populated from a multi-step non-teacher seat trajectory
+    td_step_adv: float = 0.0       # V6 1-step TD value delta clipped to [-1, 1]
+    opp_belief: np.ndarray | None = None  # [3, 3] (V7) or [3, 6] (V8) float32 opp hand belief targets
+    seat_step_idx: int = 0         # V8 chronological decision index along (game_key, seat) trajectory
+    oracle_td_adv: float = 0.0     # V8 Suphx privileged 1-step TD advantage V_oracle(s_{t+1}) - V_oracle(s_t)
+    has_oracle_adv: bool = False   # True once refreshed from live Suphx oracle critic head on train_ds
 
 
 class AlphaZeroReplayDataset(Dataset):
@@ -110,6 +120,7 @@ class AlphaZeroReplayDataset(Dataset):
                 "unique_games": 0,
                 "win_frac": 0.0,
                 "has_state_delta": 0,
+                "has_opp_belief": 0,
                 "ar_step_samples": 0,
                 "surfaces": {},
             }
@@ -118,6 +129,7 @@ class AlphaZeroReplayDataset(Dataset):
         pol_tr = sum(1 for s in self.samples if s.policy_trainable)
         wins = sum(1 for s in self.samples if s.outcome_z > 0)
         delta_n = sum(1 for s in self.samples if s.state_delta is not None)
+        belief_n = sum(1 for s in self.samples if s.opp_belief is not None)
         ar_n = sum(1 for s in self.samples if s.ar_steps)
         uniq_games = len({s.game_key for s in self.samples if s.game_key})
         surfaces: dict[str, int] = {}
@@ -132,6 +144,7 @@ class AlphaZeroReplayDataset(Dataset):
             "unique_games": uniq_games,
             "win_frac": round(wins / total, 4),
             "has_state_delta": delta_n,
+            "has_opp_belief": belief_n,
             "ar_step_samples": ar_n,
             "surfaces": surfaces,
         }
@@ -241,6 +254,7 @@ def _load_one_dir(
     recency_weight: float = 1.0,
     allowed_game_ids: set[str] | None = None,
     val_eligible: bool = True,
+    td_n_steps: int = 4,
 ) -> None:
     games_file = sp_dir / "games_summary.jsonl"
     traj_file = _resolve_traj_file(sp_dir)
@@ -320,14 +334,24 @@ def _load_one_dir(
         if raw_state.ndim != 1 or raw_state.shape[0] not in (V5_GLOBAL_DIM, GLOBAL_DIM, STATE_DIM):
             continue
 
+        raw_opp_raw = row.get("opponents")
+        raw_opp_cols = 0
+        if raw_opp_raw is not None:
+            raw_opp_arr = np.asarray(raw_opp_raw, dtype=np.float32)
+            if raw_opp_arr.ndim == 2 and raw_opp_arr.shape[0] == OPP_SLOTS:
+                raw_opp_cols = int(raw_opp_arr.shape[1])
+        else:
+            raw_opp_arr = None
+
         is_v5 = (
             raw_state.shape[0] == V5_GLOBAL_DIM
             or raw_actions.shape[1] == V5_ACTION_DIM
+            or raw_opp_cols == V8_OPP_DIM
             or row.get("state_delta") is not None
             or row.get("ar_steps") is not None
         )
         tgt_g_dim = V5_GLOBAL_DIM if is_v5 else GLOBAL_DIM
-        tgt_o_dim = V5_OPP_DIM if is_v5 else OPP_DIM
+        tgt_o_dim = V8_OPP_DIM if raw_opp_cols == V8_OPP_DIM else (V5_OPP_DIM if is_v5 else OPP_DIM)
         tgt_e_dim = V5_ENTITY_DIM if is_v5 else ENTITY_DIM
         tgt_max_e = V5_MAX_ENTITIES if is_v5 else MAX_ENTITIES
         tgt_a_dim = V5_ACTION_DIM if is_v5 else ACTION_DIM
@@ -335,12 +359,8 @@ def _load_one_dir(
         actions = _pad_2d(raw_actions, tgt_a_dim, dtype=np.float16)
         state = _pad_1d(raw_state, tgt_g_dim)
 
-        if row.get("opponents") is not None:
-            raw_opp = np.asarray(row["opponents"], dtype=np.float32)
-            if raw_opp.ndim == 2 and raw_opp.shape[0] == OPP_SLOTS and raw_opp.shape[1] in (V5_OPP_DIM, OPP_DIM):
-                opponents = _pad_2d(raw_opp, tgt_o_dim, max_rows=OPP_SLOTS)
-            else:
-                opponents = np.zeros((OPP_SLOTS, tgt_o_dim), dtype=np.float32)
+        if raw_opp_arr is not None and raw_opp_cols in (V8_OPP_DIM, V5_OPP_DIM, OPP_DIM):
+            opponents = _pad_2d(raw_opp_arr, tgt_o_dim, max_rows=OPP_SLOTS)
         else:
             opponents = np.zeros((OPP_SLOTS, tgt_o_dim), dtype=np.float32)
 
@@ -389,6 +409,26 @@ def _load_one_dir(
             sd = np.asarray(raw_delta, dtype=np.float32)
             if sd.shape == (V5_AUX_DELTA_DIM,) and np.all(np.isfinite(sd)):
                 state_delta = np.clip(sd, -5.0, 5.0)
+
+        # V7/V8 Opponent hand belief targets: [3, 3] (V7) or [3, 6] (V8)
+        opp_belief: np.ndarray | None = None
+        raw_belief = row.get("opp_belief")
+        if raw_belief is not None:
+            try:
+                arr = np.asarray(raw_belief, dtype=np.float32)
+            except (TypeError, ValueError):
+                arr = np.empty(0, dtype=np.float32)
+            if arr.shape == (OPP_SLOTS * V7_BELIEF_DIM,):
+                arr = arr.reshape((OPP_SLOTS, V7_BELIEF_DIM))
+            elif arr.shape == (OPP_SLOTS * V8_BELIEF_DIM,):
+                arr = arr.reshape((OPP_SLOTS, V8_BELIEF_DIM))
+            if (
+                arr.ndim == 2
+                and arr.shape[0] == OPP_SLOTS
+                and arr.shape[1] in (V7_BELIEF_DIM, V8_BELIEF_DIM)
+                and np.all(np.isfinite(arr))
+            ):
+                opp_belief = np.clip(arr, 0.0, 1.0)
 
         # V5 Multi-step autoregressive pointer sequence (steps 1..T)
         ar_steps_parsed: list[dict[str, Any]] | None = None
@@ -516,11 +556,13 @@ def _load_one_dir(
                 seat_key=s_key,
                 value_active=True,
                 val_eligible=val_eligible,
+                opp_belief=opp_belief,
             )
         )
         seat_sample_idxs.setdefault(key, []).append(sample_idx)
 
-    # Back-patch exact per-(game_id, seat) elim_rank & length-damped sample_weight
+    # Back-patch exact per-(game_id, seat) elim_rank, length-damped sample_weight, & V6 N-step TD targets
+    td_n = int(td_n_steps)
     for key, idxs in seat_sample_idxs.items():
         if not idxs:
             continue
@@ -531,10 +573,22 @@ def _load_one_dir(
         else:
             alive_opps = seat_last_alive.get(key, -1)
             elim_rank = max(1, min(3, alive_opps)) if alive_opps >= 1 else -1
-        for idx in idxs:
+        n_idxs = len(idxs)
+        compute_td = td_n > 0 and n_idxs >= 2 and not first_s.is_teacher
+        for pos, idx in enumerate(idxs):
             s = out_samples[idx]
+            s.seat_step_idx = pos
             s.elim_rank = elim_rank
             s.sample_weight = per_step_w
+            if compute_td:
+                next_pos = pos + td_n
+                if next_pos < n_idxs:
+                    s.td_next_v = float(max(-1.0, min(1.0, out_samples[idxs[next_pos]].nn_v_old)))
+                else:
+                    s.td_next_v = float(s.outcome_z)
+                s.has_td_next = True
+                v_after = out_samples[idxs[pos + 1]].nn_v_old if (pos + 1 < n_idxs) else s.outcome_z
+                s.td_step_adv = float(max(-1.0, min(1.0, v_after - s.nn_v_old)))
 
 
 def load_replay_window(
@@ -545,11 +599,13 @@ def load_replay_window(
     anchor_max_games: int = 0,
     anchor_weight: float = 0.50,
     anchor_seed: int = 20261204,
+    td_n_steps: int = 4,
 ) -> AlphaZeroReplayDataset:
     """Load trajectories from policy+value dirs, older value-only dirs, and optional Stage 0 anchor corpus.
 
-    Supports `.jsonl` and `.jsonl.gz`, chunked corpus dirs (`chunk_*`), V1/V3/V4+Text/V5 formats,
-    exponential recency decay (`recency_decay ** age`), and random Stage 0 value-only anchor subsampling.
+    Supports `.jsonl` and `.jsonl.gz`, chunked corpus dirs (`chunk_*`), V1/V3/V4+Text/V5/V6 formats,
+    exponential recency decay (`recency_decay ** age`), N-step TD bootstrapping (`td_n_steps`), and
+    random Stage 0 value-only anchor subsampling.
     """
     decay = max(0.1, min(1.0, float(recency_decay)))
     ordered: list[tuple[Path, bool]] = []
@@ -570,7 +626,13 @@ def load_replay_window(
     for idx, (d_path, allow_pol) in enumerate(ordered):
         age = max(0, (n_dirs - 1) - idx)
         rec_w = decay ** age
-        _load_one_dir(d_path, allow_policy=allow_pol, out_samples=samples, recency_weight=rec_w)
+        _load_one_dir(
+            d_path,
+            allow_policy=allow_pol,
+            out_samples=samples,
+            recency_weight=rec_w,
+            td_n_steps=td_n_steps,
+        )
         gc.collect()
 
     # Optional Stage 0 value-only anchor mixing (random subset of teacher corpus per iter to prevent forgetting)
@@ -603,6 +665,7 @@ def load_replay_window(
                         recency_weight=float(anchor_weight),
                         allowed_game_ids=gids,
                         val_eligible=False,
+                        td_n_steps=0,
                     )
                 gc.collect()
 
@@ -616,19 +679,30 @@ def load_replay_window(
 
 
 def collate_replay_batch(batch: list[ReplaySample]) -> dict[str, Any]:
-    """Pad variable-length legal action menus and visible entity pools into dense tensors with masks (V1-V5)."""
+    """Pad variable-length legal action menus and visible entity pools into dense tensors with masks (V1-V8)."""
     bsz = len(batch)
     is_v5_batch = any(
         s.is_v5
         or s.state.shape[0] > GLOBAL_DIM
+        or s.opponents.shape[1] > OPP_DIM
         or s.actions.shape[1] > ACTION_DIM
         or (s.entities is not None and s.entities.shape[1] > ENTITY_DIM)
         for s in batch
     )
+    has_v8_opp = any(s.opponents.shape[1] >= V8_OPP_DIM for s in batch)
+    has_v8_belief = any(
+        s.opp_belief is not None
+        and (
+            (s.opp_belief.ndim == 2 and s.opp_belief.shape[1] >= V8_BELIEF_DIM)
+            or s.opp_belief.size >= OPP_SLOTS * V8_BELIEF_DIM
+        )
+        for s in batch
+    )
     g_dim = V5_GLOBAL_DIM if is_v5_batch else GLOBAL_DIM
-    o_dim = V5_OPP_DIM if is_v5_batch else OPP_DIM
+    o_dim = V8_OPP_DIM if has_v8_opp else (V5_OPP_DIM if is_v5_batch else OPP_DIM)
     e_dim = V5_ENTITY_DIM if is_v5_batch else ENTITY_DIM
     a_dim = V5_ACTION_DIM if is_v5_batch else ACTION_DIM
+    b_dim = V8_BELIEF_DIM if has_v8_belief else V7_BELIEF_DIM
 
     max_a = max(s.actions.shape[0] for s in batch)
     max_e = max((s.entities.shape[0] if s.entities is not None else 0) for s in batch)
@@ -657,11 +731,19 @@ def collate_replay_batch(batch: list[ReplaySample]) -> dict[str, Any]:
     turns_remaining_log = np.full(bsz, -1.0, dtype=np.float32)
     mcts_q = np.zeros(bsz, dtype=np.float32)
     nn_v_old = np.zeros(bsz, dtype=np.float32)
+    td_next_v = np.zeros(bsz, dtype=np.float32)
+    has_td_next = np.zeros(bsz, dtype=np.bool_)
+    td_step_adv = np.zeros(bsz, dtype=np.float32)
+    oracle_td_adv = np.zeros(bsz, dtype=np.float32)
+    has_oracle_adv = np.zeros(bsz, dtype=np.bool_)
     surface_id = np.zeros(bsz, dtype=np.int64)
     turn = np.ones(bsz, dtype=np.float32)
     sample_weight = np.ones(bsz, dtype=np.float32)
     state_delta = np.zeros((bsz, V5_AUX_DELTA_DIM), dtype=np.float32)
     has_state_delta = np.zeros(bsz, dtype=np.bool_)
+    opp_belief = np.zeros((bsz, OPP_SLOTS, b_dim), dtype=np.float32)
+    opp_belief_mask = np.zeros((bsz, OPP_SLOTS, b_dim), dtype=np.bool_)
+    has_opp_belief = np.zeros(bsz, dtype=np.bool_)
     ar_steps_batch: list[list[dict[str, Any]] | None] = [None] * bsz
 
     for i, s in enumerate(batch):
@@ -701,12 +783,28 @@ def collate_replay_batch(batch: list[ReplaySample]) -> dict[str, Any]:
         turns_remaining_log[i] = s.turns_remaining_log
         mcts_q[i] = s.mcts_q
         nn_v_old[i] = s.nn_v_old
+        td_next_v[i] = float(s.td_next_v)
+        has_td_next[i] = bool(s.has_td_next)
+        td_step_adv[i] = float(s.td_step_adv)
+        oracle_td_adv[i] = float(s.oracle_td_adv)
+        has_oracle_adv[i] = bool(s.has_oracle_adv)
         surface_id[i] = SURFACE_TO_ID.get(s.surface, 3)
         turn[i] = float(max(0, s.turn))
         sample_weight[i] = float(s.sample_weight)
         if s.state_delta is not None and s.state_delta.shape == (V5_AUX_DELTA_DIM,):
             state_delta[i] = s.state_delta
             has_state_delta[i] = True
+        if s.opp_belief is not None:
+            ob = np.asarray(s.opp_belief, dtype=np.float32)
+            if ob.shape == (OPP_SLOTS * V7_BELIEF_DIM,):
+                ob = ob.reshape((OPP_SLOTS, V7_BELIEF_DIM))
+            elif ob.shape == (OPP_SLOTS * V8_BELIEF_DIM,):
+                ob = ob.reshape((OPP_SLOTS, V8_BELIEF_DIM))
+            if ob.ndim == 2 and ob.shape[0] == OPP_SLOTS and ob.shape[1] in (V7_BELIEF_DIM, V8_BELIEF_DIM):
+                cols = min(b_dim, ob.shape[1])
+                opp_belief[i, :, :cols] = ob[:, :cols]
+                opp_belief_mask[i, :, :cols] = True
+                has_opp_belief[i] = True
         if s.ar_steps:
             ar_steps_batch[i] = s.ar_steps
 
@@ -735,10 +833,18 @@ def collate_replay_batch(batch: list[ReplaySample]) -> dict[str, Any]:
         "turns_remaining_log": torch.from_numpy(turns_remaining_log),
         "mcts_q": torch.from_numpy(mcts_q),
         "nn_v_old": torch.from_numpy(nn_v_old),
+        "td_next_v": torch.from_numpy(td_next_v),
+        "has_td_next": torch.from_numpy(has_td_next),
+        "td_step_adv": torch.from_numpy(td_step_adv),
+        "oracle_td_adv": torch.from_numpy(oracle_td_adv),
+        "has_oracle_adv": torch.from_numpy(has_oracle_adv),
         "surface_id": torch.from_numpy(surface_id),
         "turn": torch.from_numpy(turn),
         "sample_weight": torch.from_numpy(sample_weight),
         "state_delta": torch.from_numpy(state_delta),
         "has_state_delta": torch.from_numpy(has_state_delta),
+        "opp_belief": torch.from_numpy(opp_belief),
+        "opp_belief_mask": torch.from_numpy(opp_belief_mask),
+        "has_opp_belief": torch.from_numpy(has_opp_belief),
         "ar_steps": ar_steps_batch,
     }

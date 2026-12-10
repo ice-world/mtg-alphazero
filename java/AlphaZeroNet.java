@@ -305,8 +305,41 @@ public final class AlphaZeroNet {
         return arch == Arch.V5_ONNX;
     }
 
+    public boolean isV8() {
+        return arch == Arch.V5_ONNX && onnxV5 != null
+            && (onnxV5.oppDim >= EdhFeatures.V8_OPP_DIM || onnxV5.beliefDim >= EdhFeatures.V8_BELIEF_DIM);
+    }
+
+    public int oppDim() {
+        if (arch == Arch.V5_ONNX && onnxV5 != null) return onnxV5.oppDim;
+        return OPP_DIM;
+    }
+
+    public int beliefDim() {
+        if (arch == Arch.V5_ONNX && onnxV5 != null) return onnxV5.beliefDim;
+        return 0;
+    }
+
     public int actionDim() {
         return actionDim;
+    }
+
+    public EncodedObs[] encodeObservationsBatch(List<EdhFeatures.Observation> batch) {
+        if (batch == null || batch.isEmpty()) return new EncodedObs[0];
+        if (arch == Arch.V5_ONNX && onnxV5 != null && batch.size() > 1) {
+            OnnxV5Net.EncodedV5[] v5s = onnxV5.encodeBatch(batch);
+            EncodedObs[] out = new EncodedObs[v5s.length];
+            for (int i = 0; i < v5s.length; i++) {
+                EdhFeatures.Observation o = batch.get(i);
+                out[i] = new EncodedObs(null, null, null, o != null ? o.seatAlive : null, null, null, v5s[i]);
+            }
+            return out;
+        }
+        EncodedObs[] out = new EncodedObs[batch.size()];
+        for (int i = 0; i < batch.size(); i++) {
+            out[i] = encodeObservation(batch.get(i));
+        }
+        return out;
     }
 
     public EncodedObs encodeObservation(EdhFeatures.Observation obs) {
@@ -833,6 +866,9 @@ public final class AlphaZeroNet {
             java.util.LinkedHashMap<String, Object> out = new java.util.LinkedHashMap<>();
             out.put("value", value);
             out.put("seat_win_probs", seatWinProbs);
+            if (net.isV5() && enc.v5 != null && enc.v5.oppBeliefProbs != null) {
+                out.put("opp_belief_probs", enc.v5.oppBeliefProbs);
+            }
             out.put("logits", logits);
             out.put("log_probs", logProbs);
             out.put("probs", probs);

@@ -25,6 +25,8 @@ from mtg_alphazero.features import (
     V5_ENTITY_DIM,
     V5_GLOBAL_DIM,
     V5_OPP_DIM,
+    V8_BELIEF_DIM,
+    V8_OPP_DIM,
 )
 from mtg_alphazero.forge_env import JAVA_DIR, REPO_ROOT, ensure_onnxruntime_jar
 from mtg_alphazero.model import (
@@ -693,4 +695,143 @@ def test_v5_text_encoder_and_onnx_java_parity(tmp_path: Path) -> None:
         for s_idx, pt_sl in enumerate(pt_ar_logits):
             np.testing.assert_allclose(np.asarray(j_v5["ar_step_logits"][s_idx]), pt_sl, atol=1e-5)
         np.testing.assert_allclose(np.asarray(j_v5["final_ar_ctx"]), pt_final_ar, atol=1e-5)
+
+
+def test_v8_belief_onnx_java_parity_and_warm_start(tmp_path: Path) -> None:
+    """Verify V8 (opp_dim=26, belief_dim=6) PyTorch <-> Java ONNX parity (< 1e-5), oracle ONNX exclusion, and V7->V8 warm-start."""
+    import onnxruntime as ort
+
+    cmds = _compile_standalone_java(tmp_path)
+    if cmds is None:
+        pytest.skip("Java overlay not compiled and system gson.jar unavailable; run `mtg-alphazero build` first.")
+    java_cmd, _ = cmds
+
+    # 1. Verify V7 -> V8 warm-start preserves exact logits, value, and V7 belief slots 0..2 when V8 extra cols are zero!
+    torch.manual_seed(20261208)
+    m_v7 = AlphaZeroV5TransformerNet(
+        hidden_dim=64, num_layers=2, num_heads=4, ffn_dim=128,
+        opp_dim=V5_OPP_DIM, belief_dim=3, dropout=0.0, value_dropout=0.0,
+    )
+    m_v7.eval()
+    v7_pt = tmp_path / "v7_ckpt.pt"
+    v7_json = tmp_path / "v7_ckpt.json"
+    m_v7.save_bundle(v7_pt, v7_json, metadata={"iteration": 12})
+
+    m_v8_ws = AlphaZeroV5TransformerNet(
+        hidden_dim=64, num_layers=2, num_heads=4, ffn_dim=128,
+        opp_dim=V8_OPP_DIM, belief_dim=V8_BELIEF_DIM, dropout=0.0, value_dropout=0.0,
+    )
+    ws_info = m_v8_ws.warm_start_from_v7_checkpoint(v7_pt)
+    assert ws_info["iteration"] == 12
+    m_v8_ws.eval()
+
+    rng = np.random.default_rng(8080)
+    g = torch.from_numpy(rng.normal(size=(2, V5_GLOBAL_DIM)).astype(np.float32))
+    opps_v7 = torch.from_numpy(rng.normal(size=(2, OPP_SLOTS, V5_OPP_DIM)).astype(np.float32))
+    opps_v8_pad = torch.zeros((2, OPP_SLOTS, V8_OPP_DIM), dtype=torch.float32)
+    opps_v8_pad[:, :, :V5_OPP_DIM] = opps_v7
+    alive = torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0]], dtype=torch.float32)
+    ents = torch.from_numpy(rng.normal(size=(2, 6, V5_ENTITY_DIM)).astype(np.float32))
+    emask = torch.ones((2, 6), dtype=torch.float32)
+    acts = torch.from_numpy(rng.normal(size=(2, 5, V5_ACTION_DIM)).astype(np.float32))
+    offs = torch.zeros((2, 5), dtype=torch.float32)
+    ts = torch.tensor([[-1, -1, 1, 2, 0], [-1, 0, 1, 3, -1]], dtype=torch.long)
+    te = torch.tensor([[-1, -1, 0, 3, 5], [-1, 2, 4, -1, 1]], dtype=torch.long)
+
+    with torch.no_grad():
+        o7 = m_v7.forward_v5(g, opps_v7, alive, acts, offs, ents, emask, ts, te)
+        o8 = m_v8_ws.forward_v5(g, opps_v8_pad, alive, acts, offs, ents, emask, ts, te)
+    torch.testing.assert_close(o8["logits"], o7["logits"], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(o8["values"], o7["values"], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(o8["seat_win_probs"], o7["seat_win_probs"], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(o8["opp_belief_logits"][:, :, :3], o7["opp_belief_logits"], atol=1e-5, rtol=1e-5)
+
+    # 2. Export full V8 Big-Cup Transformer (opp_dim=26, belief_dim=6) and verify ONNX outputs + Java parity < 1e-5
+    torch.manual_seed(20261209)
+    m_v8 = AlphaZeroV5TransformerNet(
+        hidden_dim=128, num_layers=2, num_heads=4, ffn_dim=256,
+        opp_dim=V8_OPP_DIM, belief_dim=V8_BELIEF_DIM, dropout=0.0, value_dropout=0.2,
+    )
+    m_v8.eval()
+    v8_manifest = tmp_path / "model_v8.json"
+    m_v8.export_onnx_v5(v8_manifest)
+    manifest_obj = json.loads(v8_manifest.read_text(encoding="utf-8"))
+    assert manifest_obj["opp_dim"] == V8_OPP_DIM
+    assert manifest_obj["belief_dim"] == V8_BELIEF_DIM
+
+    # Verify ONNX encoder exports 8 outputs including opp_belief_probs and STRICTLY excludes oracle_critic / true_opp_hand
+    enc_sess = ort.InferenceSession(str(tmp_path / manifest_obj["encoder_onnx"]), providers=["CPUExecutionProvider"])
+    in_names = [i.name for i in enc_sess.get_inputs()]
+    out_names = [o.name for o in enc_sess.get_outputs()]
+    assert "true_opp_hand" not in in_names and "oracle" not in " ".join(in_names + out_names).lower()
+    assert len(out_names) == 8 and out_names[-1] == "opp_belief_probs"
+
+    for tag, alive_list, n_ent, n_act in [
+        ("v8_4p_16ent", [1.0, 1.0, 1.0, 1.0], 16, 9),
+        ("v8_3p_4ent", [1.0, 1.0, 0.0, 1.0], 4, 6),
+        ("v8_4p_0ent", [1.0, 1.0, 1.0, 1.0], 0, 4),
+    ]:
+        g_s = rng.normal(size=(V5_GLOBAL_DIM,)).astype(np.float32)
+        opps_s = rng.normal(size=(OPP_SLOTS, V8_OPP_DIM)).astype(np.float32)
+        seat_a = np.asarray(alive_list, dtype=np.float32)
+        for j in range(OPP_SLOTS):
+            if seat_a[j + 1] < 0.5:
+                opps_s[j] = 0.0
+        ents_s = rng.normal(size=(n_ent, V5_ENTITY_DIM)).astype(np.float32)
+        acts_s = rng.normal(size=(n_act, V5_ACTION_DIM)).astype(np.float32)
+        offs_s = rng.normal(scale=0.2, size=(n_act,)).astype(np.float32)
+        ts_s = rng.integers(-1, 4, size=(n_act,), dtype=np.int64)
+        te_s = rng.integers(-1, n_ent, size=(n_act,), dtype=np.int64) if n_ent > 0 else np.full(n_act, -1, dtype=np.int64)
+        gids_s = np.arange(n_act, dtype=np.int64)
+
+        inp_v8 = tmp_path / f"input_{tag}.json"
+        inp_v8.write_text(
+            json.dumps(
+                {
+                    "global_state": g_s.tolist(),
+                    "opponents": opps_s.tolist(),
+                    "seat_alive": seat_a.tolist(),
+                    "entities": ents_s.tolist(),
+                    "actions": acts_s.tolist(),
+                    "offsets": offs_s.tolist(),
+                    "target_seats": ts_s.tolist(),
+                    "target_entities": te_s.tolist(),
+                    "group_ids": gids_s.tolist(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        with torch.no_grad():
+            ent_t = torch.zeros((1, 1, V5_ENTITY_DIM)) if n_ent == 0 else torch.from_numpy(ents_s).unsqueeze(0)
+            emask_t = torch.zeros((1, 1)) if n_ent == 0 else torch.ones((1, n_ent))
+            pt_out = m_v8.forward_v5(
+                torch.from_numpy(g_s).unsqueeze(0),
+                torch.from_numpy(opps_s).unsqueeze(0),
+                torch.from_numpy(seat_a).unsqueeze(0),
+                torch.from_numpy(acts_s).unsqueeze(0),
+                torch.from_numpy(offs_s).unsqueeze(0),
+                entities=ent_t,
+                entity_mask=emask_t,
+                target_seats=torch.from_numpy(ts_s).unsqueeze(0),
+                target_entities=torch.from_numpy(te_s).unsqueeze(0),
+                group_ids=torch.from_numpy(gids_s).unsqueeze(0),
+            )
+            pt_v = float(pt_out["values"][0].item())
+            pt_swp = pt_out["seat_win_probs"][0].numpy()
+            pt_bel = pt_out["opp_belief_probs"][0].numpy()
+            pt_l = pt_out["logits"][0].numpy()
+            pt_lp = pt_out["log_probs"][0].numpy()
+
+        proc8 = subprocess.run([*java_cmd, str(v8_manifest), str(inp_v8)], capture_output=True, text=True, check=True)
+        j_v8 = json.loads(proc8.stdout.strip().splitlines()[-1])
+        assert abs(j_v8["value"] - pt_v) < 1e-5
+        np.testing.assert_allclose(np.asarray(j_v8["seat_win_probs"]), pt_swp, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(j_v8["opp_belief_probs"]), pt_bel, atol=1e-5)
+        # Dead opponent seat belief probabilities must be strictly zeroed
+        for j in range(OPP_SLOTS):
+            if seat_a[j + 1] < 0.5:
+                np.testing.assert_allclose(np.asarray(j_v8["opp_belief_probs"])[j], 0.0, atol=1e-7)
+        np.testing.assert_allclose(np.asarray(j_v8["logits"]), pt_l, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(j_v8["log_probs"]), pt_lp, atol=1e-5)
+
 

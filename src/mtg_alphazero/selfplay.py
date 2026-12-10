@@ -94,6 +94,68 @@ def detect_hardware(
     }
 
 
+def pfsp_sample_checkpoint(
+    hist_strs: list[str],
+    pfsp_ckpt_stats: dict[str, dict[str, Any]] | None,
+    rng: random.Random,
+    power: float = 2.0,
+    exploiter_prob: float = 0.0,
+) -> str:
+    """Sample a historical opponent checkpoint via AlphaStar Prioritized Fictitious Self-Play (PFSP) + Exploiter."""
+    if len(hist_strs) == 1:
+        return hist_strs[0]
+    p_exp = max(0.25, float(power))
+    stats_map = pfsp_ckpt_stats or {}
+    weights: list[float] = []
+    for p in hist_strs:
+        st = stats_map.get(Path(p).stem) or {}
+        wins = float(st.get("wins", 0))
+        games = float(st.get("games", 0))
+        wr = (wins + 1.0) / (games + 2.0) if games > 0.0 else 0.25
+        weights.append(max(1e-3, 1.0 - wr) ** p_exp)
+    if exploiter_prob > 0.0 and pfsp_ckpt_stats and rng.random() < exploiter_prob:
+        max_w = max(weights)
+        best = [p for p, w in zip(hist_strs, weights) if w >= max_w - 1e-12]
+        return rng.choice(best)
+    return rng.choices(hist_strs, weights=weights, k=1)[0]
+
+
+def update_pfsp_stats(
+    outcomes: list[dict[str, Any]],
+    ckpt_stats: dict[str, dict[str, int]],
+    deck_stats: dict[str, dict[str, int]],
+) -> None:
+    """Update rolling PFSP per-checkpoint and per-deck win/game statistics from natural MCTS self-play outcomes."""
+    for r in outcomes:
+        if r.get("win") is None or not r.get("policy_trainable", True):
+            continue
+        w_seat = r.get("winner_seat")
+        rec = list(r.get("recorded_seats") or ([r["seat"]] if r.get("seat") is not None else []))
+        pod = r.get("pod") or []
+        for s in rec:
+            si = int(s)
+            if 0 <= si < len(pod):
+                d = str(pod[si])
+                ds = deck_stats.setdefault(d, {"wins": 0, "games": 0})
+                ds["games"] = int(ds.get("games", 0)) + 1
+                if w_seat is not None and int(w_seat) == si:
+                    ds["wins"] = int(ds.get("wins", 0)) + 1
+        specs = r.get("seat_specs") or []
+        agent_won = w_seat is not None and w_seat in rec
+        seen_stems: set[str] = set()
+        for opp_s, spec in enumerate(specs):
+            if opp_s in rec or not isinstance(spec, str) or not spec.startswith("policy|"):
+                continue
+            stem = Path(spec.split("|", 1)[1]).stem
+            if stem in seen_stems:
+                continue
+            seen_stems.add(stem)
+            cs = ckpt_stats.setdefault(stem, {"wins": 0, "games": 0})
+            cs["games"] = int(cs.get("games", 0)) + 1
+            if agent_won:
+                cs["wins"] = int(cs.get("wins", 0)) + 1
+
+
 def make_selfplay_schedule(
     decks: list[str],
     num_games: int,
@@ -101,8 +163,10 @@ def make_selfplay_schedule(
     opponent_pool: list[str] | None = None,
     brackets: dict[str, list[str]] | None = None,
     num_players: int = 4,
+    pfsp_deck_stats: dict[str, dict[str, Any]] | None = None,
+    pfsp_deck_weight: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """Create a seat-balanced, deck-balanced (and optionally bracket-stratified) 2-4 player schedule."""
+    """Create a seat-balanced, deck-balanced (and optionally bracket-stratified / PFSP-weighted) 2-4 player schedule."""
     n_players = int(num_players)
     if n_players < 2 or n_players > 4:
         raise ValueError(f"num_players must be in [2, 4], got {n_players}")
@@ -121,11 +185,27 @@ def make_selfplay_schedule(
                 for d in uniq:
                     deck_to_bracket[d] = (str(b_name), uniq)
 
+    deck_w = max(0.0, min(1.0, float(pfsp_deck_weight)))
+    use_pfsp_decks = deck_w > 0.0 and bool(pfsp_deck_stats)
+    deck_weights: list[float] = []
+    if use_pfsp_decks:
+        assert pfsp_deck_stats is not None
+        base_prior = 1.0 / n_players
+        for d in decks:
+            st = pfsp_deck_stats.get(d) or {}
+            w = float(st.get("wins", 0))
+            g = float(st.get("games", 0))
+            wr = (w + 1.0) / (g + 2.0) if g > 0.0 else base_prior
+            deck_weights.append(max(1e-3, 1.0 - wr) ** 2.0)
+
     game_seeds = rng.sample(range(10_000_000, 999_000_000), num_games)
     jobs: list[dict[str, Any]] = []
     need_opps = n_players - 1
     for i in range(num_games):
-        deck = decks[i % len(decks)]
+        if use_pfsp_decks and rng.random() < deck_w:
+            deck = rng.choices(decks, weights=deck_weights, k=1)[0]
+        else:
+            deck = decks[i % len(decks)]
         seat = (i // len(decks)) % n_players
         s = game_seeds[i]
         pod_rng = random.Random(s)
@@ -163,6 +243,7 @@ def build_league_seat_specs(
     history_ckpts: list[Path] | None,
     seed: int,
     num_players: int | None = None,
+    pfsp_ckpt_stats: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Assign per-seat opponent specs for staged Multi-Seat League Self-Play (2-4 players).
 
@@ -192,6 +273,22 @@ def build_league_seat_specs(
     stage = 2 if iteration <= stage2_end else 3
     p_hist = float(cfg.get("stage3_hist_prob", 0.40))
     p_latest_pol = float(cfg.get("stage3_latest_policy_prob", 0.30))
+    use_pfsp = bool(cfg.get("pfsp_enabled", False))
+    pfsp_power = float(cfg.get("pfsp_power", 2.0))
+    pfsp_exploiter_prob = float(cfg.get("pfsp_exploiter_prob", 0.15))
+
+    def _pick_hist() -> str:
+        if not hist_strs:
+            return latest_str
+        if use_pfsp:
+            return pfsp_sample_checkpoint(
+                hist_strs,
+                pfsp_ckpt_stats,
+                rng,
+                power=pfsp_power,
+                exploiter_prob=pfsp_exploiter_prob,
+            )
+        return rng.choice(hist_strs)
 
     updated: list[dict[str, Any]] = []
     for j in jobs:
@@ -204,12 +301,12 @@ def build_league_seat_specs(
             specs[s0] = f"mcts|{latest_str}"
             recorded = [s0]
             if stage == 2:
-                past = rng.choice(hist_strs) if hist_strs else latest_str
+                past = _pick_hist()
                 specs[s1] = f"policy|{past}" if rng.random() < 0.70 else "forge"
             else:
                 u = rng.random()
                 if u < p_hist:
-                    past = rng.choice(hist_strs) if hist_strs else latest_str
+                    past = _pick_hist()
                     specs[s1] = f"policy|{past}"
                 elif u < p_hist + p_latest_pol:
                     specs[s1] = f"mcts|{latest_str}"
@@ -223,12 +320,12 @@ def build_league_seat_specs(
             specs[s1] = f"mcts|{latest_str}"
             recorded = sorted([s0, s1])
             if stage == 2:
-                past = rng.choice(hist_strs) if hist_strs else latest_str
+                past = _pick_hist()
                 specs[s2] = f"policy|{past}"
             else:
                 u = rng.random()
                 if u < p_hist:
-                    past = rng.choice(hist_strs) if hist_strs else latest_str
+                    past = _pick_hist()
                     specs[s2] = f"policy|{past}"
                 elif u < p_hist + p_latest_pol:
                     specs[s2] = f"policy|{latest_str}"
@@ -242,14 +339,14 @@ def build_league_seat_specs(
             specs[s2] = f"mcts|{latest_str}"
             recorded = sorted([s0, s2])
             if stage == 2:
-                past = rng.choice(hist_strs) if hist_strs else latest_str
+                past = _pick_hist()
                 specs[s1] = f"policy|{past}"
                 specs[s3] = "forge"
             else:
                 for opp_s in (s1, s3):
                     u = rng.random()
                     if u < p_hist:
-                        past = rng.choice(hist_strs) if hist_strs else latest_str
+                        past = _pick_hist()
                         specs[opp_s] = f"policy|{past}"
                     elif u < p_hist + p_latest_pol:
                         specs[opp_s] = f"policy|{latest_str}"
@@ -269,11 +366,12 @@ def build_fast_value_jobs(
     start_index: int = 0,
     brackets: dict[str, list[str]] | None = None,
     num_players: int = 4,
+    fast_record_all_seats: bool = False,
 ) -> list[dict[str, Any]]:
     """Build fast policy-only league games (`policy_trainable=False`) to feed the Value head.
 
     Mirrors KataGo's Playout Cap Randomization: runs 6-8x faster than full MCTS games (no tree search),
-    recording `policy_rec|latest` seats per game exclusively for Value + Aux training.
+    recording either partial `policy_rec|latest` seats or symmetric all-seat records (`fast_record_all_seats=True`).
     """
     if num_fast_games <= 0:
         return []
@@ -289,7 +387,11 @@ def build_fast_value_jobs(
         if n_pl == 2:
             s1 = 1 - s0
             specs[s0] = f"policy_rec|{latest_str}"
-            if rng.random() < 0.50:
+            if fast_record_all_seats:
+                past = rng.choice(hist_strs) if hist_strs else latest_str
+                specs[s1] = f"policy_rec|{past}"
+                recorded = [0, 1]
+            elif rng.random() < 0.50:
                 specs[s1] = f"policy_rec|{latest_str}"
                 recorded = [0, 1]
             else:
@@ -302,18 +404,31 @@ def build_fast_value_jobs(
             specs[s0] = f"policy_rec|{latest_str}"
             specs[s1] = f"policy_rec|{latest_str}"
             past = rng.choice(hist_strs) if hist_strs else latest_str
-            specs[s2] = f"policy|{past}" if rng.random() < 0.50 else "forge"
-            recorded = sorted([s0, s1])
+            if fast_record_all_seats:
+                specs[s2] = f"policy_rec|{past}"
+                recorded = [0, 1, 2]
+            else:
+                specs[s2] = f"policy|{past}" if rng.random() < 0.50 else "forge"
+                recorded = sorted([s0, s1])
         else:
             s2 = (s0 + 2) % 4
             s1 = (s0 + 1) % 4
             s3 = (s0 + 3) % 4
-            specs[s0] = f"policy_rec|{latest_str}"
-            specs[s2] = f"policy_rec|{latest_str}"
-            past = rng.choice(hist_strs) if hist_strs else latest_str
-            specs[s1] = f"policy|{past}"
-            specs[s3] = "forge"
-            recorded = sorted([s0, s2])
+            if fast_record_all_seats:
+                specs[s0] = f"policy_rec|{latest_str}"
+                specs[s2] = f"policy_rec|{latest_str}"
+                past1 = rng.choice(hist_strs) if hist_strs else latest_str
+                past2 = rng.choice(hist_strs) if hist_strs else latest_str
+                specs[s1] = f"policy_rec|{past1}"
+                specs[s3] = f"policy_rec|{past2}"
+                recorded = [0, 1, 2, 3]
+            else:
+                specs[s0] = f"policy_rec|{latest_str}"
+                specs[s2] = f"policy_rec|{latest_str}"
+                past = rng.choice(hist_strs) if hist_strs else latest_str
+                specs[s1] = f"policy|{past}"
+                specs[s3] = "forge"
+                recorded = sorted([s0, s2])
         out.append(
             dict(
                 j,
@@ -337,6 +452,12 @@ def mcts_jvm_props(
     temp = float(mcts_cfg.get("temperature_eval", 0.0) if is_eval else mcts_cfg.get("temperature_train", 1.0))
     dir_eps = 0.0 if is_eval else float(mcts_cfg.get("dirichlet_eps", 0.25))
     del_pen = 0.0 if is_eval else max(0.0, float(avoidable_delegate_penalty))
+    full_prob = 1.0 if is_eval else max(0.05, min(1.0, float(mcts_cfg.get("playout_cap_full_prob", 1.0))))
+    fast_sims = max(0, int(mcts_cfg.get("playout_cap_fast_sims", 6)))
+    min_entropy = max(0.0, float(mcts_cfg.get("playout_cap_min_entropy", 0.0)))
+    quota_full_only = bool(mcts_cfg.get("quota_full_cap_only", False))
+    nn_val_cap = max(0.0, min(1.0, float(mcts_cfg.get("nn_value_weight_cap", 1.0))))
+    eff_nn_val_w = min(float(nn_value_weight), nn_val_cap)
     props = [
         f"-Daz.mcts.on={str(bool(mcts_cfg.get('enabled', True))).lower()}",
         f"-Daz.mcts.sims={int(mcts_cfg.get('sims', 16))}",
@@ -345,6 +466,8 @@ def mcts_jvm_props(
         f"-Daz.mcts.stackSims={int(mcts_cfg.get('stack_sims', 8))}",
         f"-Daz.mcts.ownStackSims={int(mcts_cfg.get('own_stack_sims', 6))}",
         f"-Daz.mcts.endStepSims={int(mcts_cfg.get('end_step_sims', 6))}",
+        f"-Daz.mcts.upkeepSims={int(mcts_cfg.get('upkeep_sims', 0))}",
+        f"-Daz.mcts.combatBeginSims={int(mcts_cfg.get('combat_begin_sims', 0))}",
         f"-Daz.mcts.depth={int(mcts_cfg.get('max_depth', 3))}",
         f"-Daz.mcts.comboMaxDepth={int(mcts_cfg.get('combo_max_depth', 6))}",
         f"-Daz.mcts.perTurnMain={int(mcts_cfg.get('per_turn_main', 3))}",
@@ -353,21 +476,41 @@ def mcts_jvm_props(
         f"-Daz.mcts.perTurnStack={int(mcts_cfg.get('per_turn_stack', 3))}",
         f"-Daz.mcts.perTurnOwnStack={int(mcts_cfg.get('per_turn_own_stack', 2))}",
         f"-Daz.mcts.perTurnEndStep={int(mcts_cfg.get('per_turn_end_step', 2))}",
+        f"-Daz.mcts.perTurnUpkeep={int(mcts_cfg.get('per_turn_upkeep', 1))}",
+        f"-Daz.mcts.perTurnCombatBegin={int(mcts_cfg.get('per_turn_combat_begin', 1))}",
         f"-Daz.mcts.beamWidth={int(mcts_cfg.get('beam_width', 3))}",
         f"-Daz.mcts.gumbel={str(bool(mcts_cfg.get('gumbel', True))).lower()}",
         f"-Daz.mcts.gumbelMaxActions={int(mcts_cfg.get('gumbel_max_actions', 8))}",
         f"-Daz.mcts.gumbelCVisit={float(mcts_cfg.get('gumbel_c_visit', 16.0))}",
         f"-Daz.mcts.gumbelCScale={float(mcts_cfg.get('gumbel_c_scale', 0.5))}",
+        f"-Daz.mcts.gumbelMinMaxNorm={str(bool(mcts_cfg.get('gumbel_min_max_norm', False))).lower()}",
+        f"-Daz.mcts.gumbelSigmaMinSpan={float(mcts_cfg.get('gumbel_sigma_min_span', 0.08)):.4f}",
+        f"-Daz.mcts.trivialMaxPrior={float(mcts_cfg.get('trivial_max_prior', 1.0)):.4f}",
+        f"-Daz.mcts.playoutCapMinEntropy={min_entropy:.4f}",
+        f"-Daz.mcts.quotaFullCapOnly={str(quota_full_only).lower()}",
+        f"-Daz.mcts.fullCapOppLookaheadProb={float(mcts_cfg.get('full_cap_opp_lookahead_prob', -1.0)):.4f}",
+        f"-Daz.mcts.beliefDeterminize={str(bool(mcts_cfg.get('belief_determinize', False))).lower()}",
+        f"-Daz.mcts.gtCfrEta={float(mcts_cfg.get('gt_cfr_eta', 0.0)):.4f}",
+        f"-Daz.mcts.nnValueWeightCap={nn_val_cap:.4f}",
+        f"-Daz.mcts.uncertaintyAdaptiveVal={str(bool(mcts_cfg.get('uncertainty_adaptive_val', False))).lower()}",
+        f"-Daz.mcts.adaptiveSims={str(bool(mcts_cfg.get('adaptive_sims', False))).lower()}",
+        f"-Daz.mcts.adaptiveMaxSims={int(mcts_cfg.get('adaptive_max_sims', 64))}",
+        f"-Daz.mcts.leafBatchSize={int(mcts_cfg.get('leaf_batch_size', 1))}",
+        f"-Daz.mcts.crackbackLookahead={str(bool(mcts_cfg.get('crackback_lookahead', False))).lower()}",
+        f"-Daz.mcts.multiOppStackResponse={str(bool(mcts_cfg.get('multi_opp_stack_response', False))).lower()}",
+        f"-Daz.mcts.antiKingmakingWeight={float(mcts_cfg.get('anti_kingmaking_weight', 0.0)):.4f}",
         f"-Daz.mcts.cpuct={float(mcts_cfg.get('c_puct', 1.6))}",
         f"-Daz.mcts.fpuReduction={float(mcts_cfg.get('fpu_reduction', 0.20))}",
         f"-Daz.mcts.fpuRootReduction={float(mcts_cfg.get('fpu_root_reduction', 0.05))}",
         f"-Daz.mcts.dirichletAlpha={float(mcts_cfg.get('dirichlet_alpha', 0.3))}",
         f"-Daz.mcts.dirichletEps={dir_eps}",
         f"-Daz.mcts.temperature={temp}",
-        f"-Daz.mcts.nnValueWeight={nn_value_weight:.4f}",
+        f"-Daz.mcts.nnValueWeight={eff_nn_val_w:.4f}",
         f"-Daz.mcts.avoidableDelegatePenalty={del_pen:.4f}",
         f"-Daz.mcts.counterHoldBonus={float(mcts_cfg.get('counter_hold_bonus', 0.08)):.4f}",
         f"-Daz.mcts.oppTurnLookaheadProb={float(mcts_cfg.get('opp_turn_lookahead_prob', 0.0)):.4f}",
+        f"-Daz.mcts.playoutCapFullProb={full_prob:.4f}",
+        f"-Daz.mcts.playoutCapFastSims={fast_sims}",
     ]
     if "learned_mulligan" in mcts_cfg:
         props.append(f"-Daz.mulligan.learned={str(bool(mcts_cfg['learned_mulligan'])).lower()}")
@@ -589,6 +732,9 @@ def run_selfplay_iteration(
     gzip_output: bool = False,
     game_format: str = "Commander",
     num_players: int = 4,
+    fast_record_all_seats: bool = False,
+    pfsp_ckpt_stats: dict[str, dict[str, Any]] | None = None,
+    pfsp_deck_stats: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one full parallel self-play iteration (or shard k/N across a multi-node CPU cluster)."""
     n_players = int(num_players)
@@ -597,7 +743,15 @@ def run_selfplay_iteration(
     d_dir = (deck_dir or (REPO_ROOT / "decks")).resolve()
     hw = detect_hardware(workers=workers, heap_mb=heap_mb)
 
-    base_jobs = make_selfplay_schedule(decks, num_games, seed, brackets=brackets, num_players=n_players)
+    base_jobs = make_selfplay_schedule(
+        decks,
+        num_games,
+        seed,
+        brackets=brackets,
+        num_players=n_players,
+        pfsp_deck_stats=pfsp_deck_stats,
+        pfsp_deck_weight=float((league_cfg or {}).get("pfsp_deck_weight", 0.0)),
+    )
     league_stage, mcts_jobs = build_league_seat_specs(
         base_jobs,
         latest_model_json=model_json,
@@ -606,6 +760,7 @@ def run_selfplay_iteration(
         history_ckpts=history_ckpts,
         seed=seed,
         num_players=n_players,
+        pfsp_ckpt_stats=pfsp_ckpt_stats,
     )
     for j in mcts_jobs:
         j.setdefault("policy_trainable", True)
@@ -619,6 +774,7 @@ def run_selfplay_iteration(
         start_index=len(mcts_jobs),
         brackets=brackets,
         num_players=n_players,
+        fast_record_all_seats=fast_record_all_seats,
     )
 
     if int(num_shards) > 1:
@@ -813,6 +969,7 @@ def run_teacher_corpus(
     resume: bool = True,
     brackets: dict[str, list[str]] | None = None,
     v5_teacher: bool = False,
+    v8_teacher: bool = False,
     game_format: str = "Commander",
     num_players: int = 4,
 ) -> dict[str, Any]:
@@ -849,8 +1006,9 @@ def run_teacher_corpus(
         else:
             pending.append((c_idx, c_jobs))
 
+    tag_suffix = "-v8" if v8_teacher else ("-v5" if v5_teacher else "")
     print(
-        f"[teacher{'-v5' if v5_teacher else ''}] {game_format} {n_players}P | target={num_games} games ({len(decks)} decks"
+        f"[teacher{tag_suffix}] {game_format} {n_players}P | target={num_games} games ({len(decks)} decks"
         f"{f', {len(brackets)} brackets' if brackets else ''}) in {total_chunks} chunks (size={csize}) | "
         f"cached={skipped}, pending={len(pending)} | hw: {hw['cpu_count']} vCPU, {hw['ram_gb']} GB -> "
         f"{n_workers} JVMs x {per_heap}MB | rates(pri={priority_rate}, cbt={combat_rate}, choice=1.0)",
@@ -862,9 +1020,11 @@ def run_teacher_corpus(
         f"-Daz.teacher.priorityRate={priority_rate:.4f}",
         f"-Daz.teacher.combatRate={combat_rate:.4f}",
     ]
-    if v5_teacher:
+    if v5_teacher or v8_teacher:
         mcts_props.append("-Daz.teacher.v5=true")
         mcts_props.append("-Daz.mulligan.learned=true")
+    if v8_teacher:
+        mcts_props.append("-Daz.teacher.v8=true")
 
     def _run_one_chunk(c_idx: int, c_jobs: list[dict[str, Any]]) -> dict[str, Any]:
         c_dir = out_dir / f"chunk_{c_idx:04d}"

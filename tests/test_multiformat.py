@@ -148,3 +148,17 @@ def test_starter_configs_and_constructed_decks_exist() -> None:
             for d in cfg["decks"][split]:
                 assert (ddir / f"{d}.dck").is_file(), f"Missing deck {d}.dck in {ddir} for {cfg_name}"
         assert 2 <= fmt.num_players <= 4
+
+
+def test_v8_java_multiformat_player_count_safety() -> None:
+    """Guard against hardcoded 4-player loops in V8 Java public-state & BeliefDeterminizer paths."""
+    root = Path(__file__).resolve().parents[1]
+    edh_feat = (root / "java" / "EdhFeatures.java").read_text(encoding="utf-8")
+    bd_src = (root / "java" / "BeliefDeterminizer.java").read_text(encoding="utf-8")
+    mcts_src = (root / "java" / "AlphaZeroMcts.java").read_text(encoding="utf-8")
+    assert "for (int v = 0; v < reg.size(); v++)" in edh_feat
+    assert "reg.size() != 4" not in edh_feat
+    assert "regs.size() != 4" not in edh_feat
+    assert "regOrig.size() == 4" not in bd_src
+    assert "getRegisteredPlayers().size() != 4" not in mcts_src
+

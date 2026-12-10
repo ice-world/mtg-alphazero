@@ -106,6 +106,123 @@ def _align_v5_inputs(
     return s_out, o_out, e_out, em_out, a_out
 
 
+def _align_belief_targets(
+    opp_belief: torch.Tensor,
+    opp_belief_mask: torch.Tensor | None,
+    target_b_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Align [B, 3, B_in] belief targets and valid-dim mask to model.belief_dim (3 or 6)."""
+    bsz, n_opp, cur_d = opp_belief.shape
+    dev = opp_belief.device
+    if opp_belief_mask is None:
+        base_mask = torch.ones((bsz, n_opp, cur_d), dtype=torch.bool, device=dev)
+    else:
+        base_mask = opp_belief_mask.to(dev)
+    if cur_d == target_b_dim:
+        return opp_belief, base_mask
+    if cur_d > target_b_dim:
+        return opp_belief[..., :target_b_dim], base_mask[..., :target_b_dim]
+    pad_d = target_b_dim - cur_d
+    b_out = torch.cat([opp_belief, torch.zeros((bsz, n_opp, pad_d), dtype=opp_belief.dtype, device=dev)], dim=-1)
+    m_out = torch.cat([base_mask, torch.zeros((bsz, n_opp, pad_d), dtype=torch.bool, device=dev)], dim=-1)
+    return b_out, m_out
+
+
+@torch.no_grad()
+def refresh_oracle_td_advantages(
+    model: AlphaZeroV5TransformerNet,
+    dataset: AlphaZeroReplayDataset,
+    batch_size: int,
+    dev: torch.device,
+    amp_dtype: torch.dtype | None = None,
+) -> int:
+    """Compute Suphx privileged single-step TD advantage A_t^oracle = V_oracle(s_{t+1}) - V_oracle(s_t) on train_ds.
+
+    Zero RAM overhead (stores scalar advantage per sample) and zero train/val leakage (called on train_ds only).
+    """
+    n_samples = len(dataset)
+    if n_samples < 2:
+        return 0
+    was_training = model.training
+    model.eval()
+    loader = DataLoader(
+        dataset,
+        batch_size=min(max(32, batch_size), n_samples),
+        shuffle=False,
+        collate_fn=collate_replay_batch,
+    )
+    amp_ctx = (
+        torch.autocast(device_type="cuda", dtype=amp_dtype)
+        if (amp_dtype is not None and dev.type == "cuda")
+        else nullcontext()
+    )
+    v_oracle_all = torch.zeros(n_samples, dtype=torch.float32)
+    has_belief_all = torch.zeros(n_samples, dtype=torch.bool)
+    offset = 0
+    for batch in loader:
+        state = batch["state"].to(dev)
+        bs = state.size(0)
+        opponents = batch["opponents"].to(dev)
+        seat_alive = batch["seat_alive"].to(dev)
+        entities = batch["entities"].to(dev)
+        entity_mask = batch["entity_mask"].to(dev)
+        actions = batch["actions"].to(dev)
+        raw_bel = batch.get("opp_belief")
+        raw_has_bel = batch.get("has_opp_belief")
+        if raw_bel is None or raw_has_bel is None:
+            offset += bs
+            continue
+        opp_bel = raw_bel.to(dev)
+        has_bel = raw_has_bel.to(dev)
+        b_aligned, _ = _align_belief_targets(opp_bel, batch.get("opp_belief_mask"), model.belief_dim)
+        with amp_ctx:
+            s_v5, o_v5, e_v5, em_v5, _ = _align_v5_inputs(
+                model, state, opponents, entities, entity_mask, actions
+            )
+            enc = model.encode_v5(s_v5, o_v5, seat_alive, e_v5, em_v5)
+            oc = model.oracle_critic_forward(enc["seats"], seat_alive, b_aligned)
+            v_oc = oc["oracle_values"].float().cpu()
+        v_oracle_all[offset : offset + bs] = v_oc
+        has_belief_all[offset : offset + bs] = has_bel.cpu()
+        offset += bs
+
+    # Group non-teacher samples by seat_key in chronological decision order
+    groups: dict[str, list[int]] = {}
+    for idx, s in enumerate(dataset.samples):
+        if s.is_teacher or not s.seat_key:
+            s.has_oracle_adv = False
+            s.oracle_td_adv = 0.0
+            continue
+        groups.setdefault(s.seat_key, []).append(idx)
+
+    updated = 0
+    for idxs in groups.values():
+        if len(idxs) < 2:
+            for idx in idxs:
+                dataset.samples[idx].has_oracle_adv = False
+            continue
+        idxs.sort(key=lambda ix: dataset.samples[ix].seat_step_idx)
+        n_g = len(idxs)
+        for pos, idx in enumerate(idxs):
+            s = dataset.samples[idx]
+            if not bool(has_belief_all[idx].item()):
+                s.has_oracle_adv = False
+                continue
+            v_cur = float(v_oracle_all[idx].item())
+            if pos + 1 < n_g and bool(has_belief_all[idxs[pos + 1]].item()):
+                v_next = float(v_oracle_all[idxs[pos + 1]].item())
+            elif pos + 1 == n_g:
+                v_next = float(s.outcome_z)
+            else:
+                v_next = float(dataset.samples[idxs[pos + 1]].nn_v_old)
+            s.oracle_td_adv = float(max(-1.0, min(1.0, v_next - v_cur)))
+            s.has_oracle_adv = True
+            updated += 1
+
+    model.train(was_training)
+    return updated
+
+
 @torch.no_grad()
 def _evaluate_validation(
     model: AnyAlphaZeroNet,
@@ -143,6 +260,10 @@ def _evaluate_validation(
     bc_n = 0
     delta_loss_sum = 0.0
     delta_n = 0
+    belief_loss_sum = 0.0
+    belief_n = 0
+    belief_hits = 0
+    belief_slots = 0
 
     amp_ctx = (
         torch.autocast(device_type="cuda", dtype=amp_dtype)
@@ -172,6 +293,20 @@ def _evaluate_validation(
         state_delta = batch["state_delta"].to(dev)
         has_state_delta = batch["has_state_delta"].to(dev)
         bs = state.size(0)
+        raw_opp_belief = batch.get("opp_belief")
+        raw_opp_belief_mask = batch.get("opp_belief_mask")
+        raw_has_opp_belief = batch.get("has_opp_belief")
+        model_b_dim = model.belief_dim if is_v5 else 3
+        opp_belief = (
+            raw_opp_belief.to(dev)
+            if raw_opp_belief is not None
+            else torch.zeros((bs, 3, model_b_dim), dtype=torch.float32, device=dev)
+        )
+        has_opp_belief = (
+            raw_has_opp_belief.to(dev)
+            if raw_has_opp_belief is not None
+            else torch.zeros(bs, dtype=torch.bool, device=dev)
+        )
 
         with amp_ctx:
             if is_v5:
@@ -205,6 +340,22 @@ def _evaluate_validation(
                         .item()
                     )
                     delta_n += int(has_state_delta.sum().item())
+                if has_opp_belief.any() and "opp_belief_logits" in out:
+                    b_logits = out["opp_belief_logits"][has_opp_belief].float()
+                    b_tgt_all, b_mask_all = _align_belief_targets(opp_belief, raw_opp_belief_mask, model.belief_dim)
+                    b_tgt = b_tgt_all[has_opp_belief]
+                    b_dim_mask = b_mask_all[has_opp_belief].float()
+                    opp_alive = (seat_alive[has_opp_belief, 1:4] > 0.5).unsqueeze(-1).float()
+                    valid_mask = opp_alive * b_dim_mask
+                    per_bce = F.binary_cross_entropy_with_logits(b_logits, b_tgt, reduction="none") * valid_mask
+                    denom = valid_mask.sum(dim=(1, 2)).clamp_min(1.0)
+                    per_sample_bce = per_bce.sum(dim=(1, 2)) / denom
+                    belief_loss_sum += float(per_sample_bce.sum().item())
+                    belief_n += int(has_opp_belief.sum().item())
+                    alive_slots = valid_mask > 0.5
+                    if alive_slots.any():
+                        belief_hits += int(((b_logits[alive_slots] > 0.0) == (b_tgt[alive_slots] >= 0.5)).sum().item())
+                        belief_slots += int(alive_slots.sum().item())
             elif is_v4:
                 out = model.forward_v4(
                     global_state=state,
@@ -305,11 +456,13 @@ def _evaluate_validation(
         "val_bc_loss": round(bc_loss_sum / bc_n, 5) if bc_n > 0 else 0.0,
         "val_teacher_top1_acc": round(bc_hits / bc_n, 4) if bc_n > 0 else 0.0,
         "val_delta_loss": round(delta_loss_sum / delta_n, 5) if delta_n > 0 else 0.0,
+        "val_belief_loss": round(belief_loss_sum / belief_n, 5) if belief_n > 0 else 0.0,
+        "val_belief_acc": round(belief_hits / belief_slots, 4) if belief_slots > 0 else 0.0,
     }
 
 
 def _is_value_param_name(name: str) -> bool:
-    return name.startswith(("win_fc", "val_fc", "rank_fc", "turns_fc"))
+    return name.startswith(("win_fc", "val_fc", "rank_fc", "turns_fc", "belief_fc", "oracle_fc"))
 
 
 def train_alphazero_step(
@@ -389,6 +542,24 @@ def train_alphazero_step(
     save_best_val = bool(train_cfg.get("save_best_val", False))
     val_patience = int(train_cfg.get("val_patience", 2))
 
+    # V6 AlphaZero/KataGo training methodology knobs (all default 0.0 for 100% V1-V5 backward compatibility)
+    policy_surprise_weight = max(0.0, float(train_cfg.get("policy_surprise_weight", 0.0)))
+    td_value_weight = max(0.0, float(train_cfg.get("td_value_weight", 0.0)))
+    seat_prior_calib_weight = max(0.0, float(train_cfg.get("seat_prior_calib_weight", 0.0)))
+    awr_td_blend = max(0.0, min(1.0, float(train_cfg.get("awr_td_blend", 0.0))))
+    awr_blunder_drop = float(train_cfg.get("awr_blunder_drop", -0.08))
+    ema_decay = max(0.0, min(0.9999, float(train_cfg.get("ema_decay", 0.0))))
+
+    # V7 Opponent Belief Aux Loss + Off-Policy Retrace(lambda) IS knobs (all default off for V1-V6 backward compat)
+    w_aux_belief = max(0.0, float(train_cfg.get("aux_belief_weight", 0.0)))
+    retrace_td = bool(train_cfg.get("retrace_td", False))
+    retrace_clip = max(0.2, float(train_cfg.get("retrace_clip", 1.0)))
+
+    # V8 Suphx Privileged Oracle Critic Distillation + Single-Step Privileged TD-Advantage AWR (default off for V1-V7 compat)
+    oracle_critic_weight = max(0.0, float(train_cfg.get("oracle_critic_weight", 0.0)))
+    oracle_distill_beta = max(0.0, min(0.8, float(train_cfg.get("oracle_distill_beta", 0.0))))
+    oracle_td_awr_blend = max(0.0, min(1.0, float(train_cfg.get("oracle_td_awr_blend", 0.0))))
+
     ds_stats = dataset.stats()
     tr_stats = train_ds.stats()
     total_samples = len(train_ds)
@@ -451,7 +622,22 @@ def train_alphazero_step(
     best_val_metrics: dict[str, Any] | None = None
     bad_val_epochs = 0
 
+    # V6 Upgrade E: Polyak EMA shadow weights (floating-point params in FP32; non-float buffers copied directly)
+    ema_shadow: dict[str, torch.Tensor] | None = None
+    ema_steps = 0
+    if ema_decay > 0.0:
+        ema_shadow = {
+            k: (v.detach().float().clone() if v.is_floating_point() else v.detach().clone())
+            for k, v in model.state_dict().items()
+        }
+
     for epoch in range(1, epochs + 1):
+        # V8 Pillar 5: Refresh live Suphx privileged single-step TD advantages on train_ds ONLY (zero val leakage!)
+        if is_v5 and oracle_critic_weight > 0.0 and oracle_td_awr_blend > 0.0:
+            oracle_warm = bool(torch.count_nonzero(model.oracle_fc2.weight).item() > 0)
+            if epoch >= 2 or epochs == 1 or oracle_warm:
+                refresh_oracle_td_advantages(model, train_ds, batch_size=batch_size, dev=dev, amp_dtype=amp_dtype)
+
         # Per-epoch sparse value subsampling (breaks 80-step same-game correlation while preserving 100% of policy steps)
         if max_val_steps > 0:
             for s in train_ds.samples:
@@ -494,6 +680,25 @@ def train_alphazero_step(
         tot_ent_searched_sum = 0.0
         tot_ent_all_sum = 0.0
         tot_kl = 0.0
+        tot_surprise_sum = 0.0
+        surprise_n = 0
+        tot_td_val_sum = 0.0
+        td_val_n = 0
+        tot_calib_sum = 0.0
+        calib_steps = 0
+        tot_belief_sum = 0.0
+        belief_n = 0
+        belief_hits = 0
+        belief_slots = 0
+        tot_oracle_sum = 0.0
+        oracle_n = 0
+        oracle_seat_hits = 0
+        oracle_seat_n = 0
+        oracle_adv_used_n = 0
+        tot_retrace_sum = 0.0
+        retrace_n = 0
+        self_win_pred_sum = 0.0
+        self_win_pred_n = 0
         searched_n = 0
         teacher_n = 0
         teacher_top1_hits = 0
@@ -526,6 +731,7 @@ def train_alphazero_step(
 
         for batch in loader:
             state = batch["state"].to(dev)
+            bs = state.size(0)
             opponents = batch["opponents"].to(dev)
             seat_alive = batch["seat_alive"].to(dev)
             entities = batch["entities"].to(dev)
@@ -549,14 +755,57 @@ def train_alphazero_step(
             turns_rem_log = batch["turns_remaining_log"].to(dev)
             mcts_q = batch["mcts_q"].to(dev)
             nn_v_old = batch["nn_v_old"].to(dev)
+            raw_td_next_v = batch.get("td_next_v")
+            raw_has_td_next = batch.get("has_td_next")
+            raw_td_step_adv = batch.get("td_step_adv")
+            td_next_v = (
+                raw_td_next_v.to(dev)
+                if raw_td_next_v is not None
+                else torch.zeros(bs, dtype=torch.float32, device=dev)
+            )
+            has_td_next = (
+                raw_has_td_next.to(dev)
+                if raw_has_td_next is not None
+                else torch.zeros(bs, dtype=torch.bool, device=dev)
+            )
+            td_step_adv = (
+                raw_td_step_adv.to(dev)
+                if raw_td_step_adv is not None
+                else torch.zeros(bs, dtype=torch.float32, device=dev)
+            )
+            raw_oracle_td_adv = batch.get("oracle_td_adv")
+            raw_has_oracle_adv = batch.get("has_oracle_adv")
+            oracle_td_adv = (
+                raw_oracle_td_adv.to(dev)
+                if raw_oracle_td_adv is not None
+                else torch.zeros(bs, dtype=torch.float32, device=dev)
+            )
+            has_oracle_adv = (
+                raw_has_oracle_adv.to(dev)
+                if raw_has_oracle_adv is not None
+                else torch.zeros(bs, dtype=torch.bool, device=dev)
+            )
             surface_id = batch["surface_id"].to(dev)
             turn = batch["turn"].to(dev)
             sample_w = batch["sample_weight"].to(dev).clamp_min(1e-4)
             state_delta = batch["state_delta"].to(dev)
             has_state_delta = batch["has_state_delta"].to(dev)
+            raw_opp_belief = batch.get("opp_belief")
+            raw_opp_belief_mask = batch.get("opp_belief_mask")
+            raw_has_opp_belief = batch.get("has_opp_belief")
+            model_b_dim = model.belief_dim if is_v5 else 3
+            opp_belief = (
+                raw_opp_belief.to(dev)
+                if raw_opp_belief is not None
+                else torch.zeros((bs, 3, model_b_dim), dtype=torch.float32, device=dev)
+            )
+            has_opp_belief = (
+                raw_has_opp_belief.to(dev)
+                if raw_has_opp_belief is not None
+                else torch.zeros(bs, dtype=torch.bool, device=dev)
+            )
             ar_steps_batch = batch.get("ar_steps")
 
-            bs = state.size(0)
             aux_loss = torch.zeros((), device=dev)
 
             # Light continuous-state & entity jitter + non-target Entity Dropout (breaks game-fingerprint memorization)
@@ -659,6 +908,12 @@ def train_alphazero_step(
                 has_wseat = val_active & (winner_seat_rel >= 0) & (winner_seat_rel < 4)
                 no_wseat = val_active & (~has_wseat)
                 per_val = torch.zeros(bs, device=dev)
+                b_tgt_aligned: torch.Tensor | None = None
+                b_mask_aligned: torch.Tensor | None = None
+                if is_v5 and has_opp_belief.any():
+                    b_tgt_aligned, b_mask_aligned = _align_belief_targets(
+                        opp_belief, raw_opp_belief_mask, model.belief_dim
+                    )
                 if has_wseat.any():
                     alpha = (smooth_base + smooth_early * torch.exp(-turn[has_wseat] / smooth_tau)).clamp(0.0, 0.85)
                     alive_sub = seat_alive[has_wseat]
@@ -672,6 +927,54 @@ def train_alphazero_step(
                         pred_wseat = seat_win_logits[has_wseat].argmax(dim=-1)
                         seat_win_hits += int((pred_wseat == winner_seat_rel[has_wseat]).sum().item())
                         seat_win_n += int(has_wseat.sum().item())
+
+                # V8 Pillar 5: Suphx Privileged Oracle Critic (detached trunk -> ZERO leakage) + Asymmetric KL Distillation
+                if (
+                    is_v5
+                    and oracle_critic_weight > 0.0
+                    and b_tgt_aligned is not None
+                    and (has_wseat & has_opp_belief).any()
+                ):
+                    oc_mask = has_wseat & has_opp_belief
+                    oc_out = model.oracle_critic_forward(
+                        out["seats"][oc_mask],
+                        seat_alive[oc_mask],
+                        b_tgt_aligned[oc_mask],
+                    )
+                    oc_logits = oc_out["oracle_seat_logits"].float()
+                    oc_probs = oc_out["oracle_seat_probs"].float()
+                    oc_alive = seat_alive[oc_mask]
+                    oc_alpha = (smooth_base + smooth_early * torch.exp(-turn[oc_mask] / smooth_tau)).clamp(0.0, 0.85)
+                    oc_unif = oc_alive / oc_alive.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                    oc_onehot = F.one_hot(winner_seat_rel[oc_mask], num_classes=4).float()
+                    oc_soft_tgt = (1.0 - oc_alpha.unsqueeze(-1)) * oc_onehot + oc_alpha.unsqueeze(-1) * oc_unif
+                    oc_lp = F.log_softmax(oc_logits, dim=-1)
+                    safe_oc_lp = torch.where(oc_alive > 0.5, oc_lp, torch.zeros_like(oc_lp))
+                    per_oc = -(oc_soft_tgt * safe_oc_lp).sum(dim=-1)
+                    oc_sw = sample_w[oc_mask]
+                    oracle_loss = (per_oc * oc_sw).sum() / oc_sw.sum().clamp_min(1e-6)
+                    aux_loss = aux_loss + oracle_critic_weight * oracle_loss
+                    with torch.no_grad():
+                        tot_oracle_sum += float(per_oc.sum().item())
+                        oracle_n += int(oc_mask.sum().item())
+                        oracle_seat_hits += int((oc_logits.argmax(dim=-1) == winner_seat_rel[oc_mask]).sum().item())
+                        oracle_seat_n += int(oc_mask.sum().item())
+
+                    if oracle_distill_beta > 0.0:
+                        p_oc_sg = oc_probs.detach()
+                        pub_lp_oc = F.log_softmax(seat_win_logits[oc_mask], dim=-1)
+                        safe_pub_lp_oc = torch.where(oc_alive > 0.5, pub_lp_oc, torch.zeros_like(pub_lp_oc))
+                        safe_oc_ent = torch.where(
+                            oc_alive > 0.5,
+                            p_oc_sg * torch.log(p_oc_sg.clamp_min(1e-8)),
+                            torch.zeros_like(p_oc_sg),
+                        )
+                        kl_oc_to_pub = (safe_oc_ent - p_oc_sg * safe_pub_lp_oc).sum(dim=-1).clamp_min(0.0)
+                        per_val[oc_mask] = (
+                            (1.0 - oracle_distill_beta) * per_val[oc_mask]
+                            + oracle_distill_beta * kl_oc_to_pub
+                        )
+
                 if no_wseat.any():
                     win_01 = (outcome_z[no_wseat] > 0).float()
                     p_self = seat_win_probs[no_wseat, 0].clamp(1e-6, 1.0 - 1e-6)
@@ -684,10 +987,30 @@ def train_alphazero_step(
                 else:
                     value_loss = torch.zeros((), device=dev)
 
-                if eff_val_lambda < 1.0 and (searched & val_active).any():
+                if eff_val_lambda < 1.0:
                     s_va = searched & val_active
-                    q_mse = F.mse_loss(values[s_va], mcts_q[s_va])
-                    value_loss = eff_val_lambda * value_loss + (1.0 - eff_val_lambda) * q_mse
+                    if s_va.any():
+                        q_mse = F.mse_loss(values[s_va], mcts_q[s_va])
+                        value_loss = eff_val_lambda * value_loss + (1.0 - eff_val_lambda) * q_mse
+                    elif td_value_weight == 0.0 and (val_active & has_td_next).any():
+                        td_va = val_active & has_td_next
+                        td_mse_blend = F.mse_loss(values[td_va], td_next_v[td_va])
+                        value_loss = eff_val_lambda * value_loss + (1.0 - eff_val_lambda) * td_mse_blend
+
+                # V6 Upgrade C: Seat-Prior Calibration Regularizer & always track self_win_pred_mean for multi-seat
+                if val_active.any():
+                    with torch.no_grad():
+                        self_win_pred_sum += float(seat_win_probs[val_active, 0].sum().item())
+                        self_win_pred_n += int(val_active.sum().item())
+                    if seat_prior_calib_weight > 0.0:
+                        n_alive = seat_alive[val_active].sum(dim=-1).clamp_min(1.0)
+                        target_p0 = (1.0 / n_alive).mean()
+                        pred_p0_mean = seat_win_probs[val_active, 0].mean()
+                        calib_loss = (pred_p0_mean - target_p0).pow(2)
+                        aux_loss = aux_loss + seat_prior_calib_weight * calib_loss
+                        with torch.no_grad():
+                            tot_calib_sum += float(calib_loss.item())
+                            calib_steps += 1
 
                 if w_aux_rank > 0.0:
                     has_rank = val_active & (elim_rank >= 0) & (elim_rank < 4)
@@ -717,15 +1040,55 @@ def train_alphazero_step(
                         dn = int(has_state_delta.sum().item())
                         tot_delta_sum += float(per_delta.sum().item())
                         delta_n += dn
+
+                # V7/V8 Opponent Hand Belief Auxiliary Loss (BCE over alive opponent slots x valid belief dims)
+                if (
+                    is_v5
+                    and w_aux_belief > 0.0
+                    and has_opp_belief.any()
+                    and b_tgt_aligned is not None
+                    and b_mask_aligned is not None
+                    and "opp_belief_logits" in out
+                ):
+                    b_logits = out["opp_belief_logits"][has_opp_belief].float()
+                    b_tgt = b_tgt_aligned[has_opp_belief]
+                    b_dim_mask = b_mask_aligned[has_opp_belief].float()
+                    opp_alive = (seat_alive[has_opp_belief, 1:4] > 0.5).unsqueeze(-1).float()
+                    valid_mask = opp_alive * b_dim_mask
+                    per_bce = F.binary_cross_entropy_with_logits(b_logits, b_tgt, reduction="none") * valid_mask
+                    denom = valid_mask.sum(dim=(1, 2)).clamp_min(1.0)
+                    per_sample_bce = per_bce.sum(dim=(1, 2)) / denom
+                    b_sw = sample_w[has_opp_belief]
+                    belief_loss = (per_sample_bce * b_sw).sum() / b_sw.sum().clamp_min(1e-6)
+                    aux_loss = aux_loss + w_aux_belief * belief_loss
+                    with torch.no_grad():
+                        tot_belief_sum += float(per_sample_bce.sum().item())
+                        belief_n += int(has_opp_belief.sum().item())
+                        alive_slots = valid_mask > 0.5
+                        if alive_slots.any():
+                            belief_hits += int(((b_logits[alive_slots] > 0.0) == (b_tgt[alive_slots] >= 0.5)).sum().item())
+                            belief_slots += int(alive_slots.sum().item())
             else:
                 logits, values = model(state_in, actions, offsets, action_mask=mask)
                 log_probs = F.log_softmax(logits.float(), dim=-1)
                 values = values.float()
-                y_val = torch.where(
-                    searched,
-                    eff_val_lambda * outcome_z + (1.0 - eff_val_lambda) * mcts_q,
-                    outcome_z,
-                )
+                if (
+                    eff_val_lambda < 1.0
+                    and td_value_weight == 0.0
+                    and not (searched & val_active).any()
+                    and (val_active & has_td_next).any()
+                ):
+                    y_val = torch.where(
+                        has_td_next,
+                        eff_val_lambda * outcome_z + (1.0 - eff_val_lambda) * td_next_v,
+                        outcome_z,
+                    )
+                else:
+                    y_val = torch.where(
+                        searched,
+                        eff_val_lambda * outcome_z + (1.0 - eff_val_lambda) * mcts_q,
+                        outcome_z,
+                    )
                 if val_active.any():
                     v_cnt = int(val_active.sum().item())
                     per_val = F.mse_loss(values[val_active], y_val[val_active], reduction="none")
@@ -735,19 +1098,55 @@ def train_alphazero_step(
                 else:
                     value_loss = torch.zeros((), device=dev)
 
+            # V6 Upgrade B + V7 Off-Policy Retrace(lambda) Truncated IS: N-Step TD value bootstrap MSE supervision
+            if td_value_weight > 0.0:
+                td_mask = val_active & has_td_next
+                if td_mask.any():
+                    per_td = F.mse_loss(values[td_mask], td_next_v[td_mask], reduction="none")
+                    td_w = sample_w[td_mask]
+                    if retrace_td:
+                        p_cur_ch = log_probs.detach().exp().gather(1, chosen.unsqueeze(1)).squeeze(1)[td_mask]
+                        p_old_ch = prior_pi.gather(1, chosen.unsqueeze(1)).squeeze(1)[td_mask].clamp_min(1e-4)
+                        rho = (p_cur_ch / p_old_ch).clamp(0.15, retrace_clip)
+                        td_w = td_w * rho
+                        with torch.no_grad():
+                            tot_retrace_sum += float(rho.sum().item())
+                            retrace_n += int(td_mask.sum().item())
+                    td_loss = (per_td * td_w).sum() / td_w.sum().clamp_min(1e-6)
+                    value_loss = value_loss + td_value_weight * td_loss
+                    with torch.no_grad():
+                        td_cnt = int(td_mask.sum().item())
+                        tot_td_val_sum += float(td_loss.item()) * td_cnt
+                        td_val_n += td_cnt
+
             probs = log_probs.exp() * mask.float()
             safe_log_p = torch.where(mask, log_probs, torch.zeros_like(log_probs))
             per_ent = -(probs * safe_log_p).sum(dim=-1)
 
-            # 1. Searched MCTS policy distillation (unbiased per-sample weighting; skips value-only games)
+            # 1. Searched MCTS policy distillation (unbiased per-sample weighting; V6 KataGo Policy Surprise Weighting)
             expected_searched = max(1.0, bs * searched_frac)
             if total_searched > 0 and searched.any():
-                per_ce_searched = -(mcts_pi[searched] * safe_log_p[searched]).sum(dim=-1)
-                ce_searched = per_ce_searched.sum() / expected_searched
+                pi_s = mcts_pi[searched]
+                per_ce_searched = -(pi_s * safe_log_p[searched]).sum(dim=-1)
+                if policy_surprise_weight > 0.0:
+                    with torch.no_grad():
+                        kl_prior = (
+                            pi_s
+                            * (
+                                torch.log(pi_s.clamp_min(1e-8))
+                                - torch.log(prior_pi[searched].clamp_min(1e-8))
+                            )
+                        ).sum(dim=-1).clamp(0.0, 2.0)
+                        raw_sw = 1.0 + policy_surprise_weight * kl_prior
+                        norm_sw = raw_sw / raw_sw.mean().clamp_min(1e-6)
+                        tot_surprise_sum += float(raw_sw.sum().item())
+                        surprise_n += int(searched.sum().item())
+                    ce_searched = (per_ce_searched * norm_sw).sum() / expected_searched
+                else:
+                    ce_searched = per_ce_searched.sum() / expected_searched
                 ent_searched = per_ent[searched].sum() / expected_searched
                 with torch.no_grad():
                     n_s = int(searched.sum().item())
-                    pi_s = mcts_pi[searched]
                     pi_ent = -(pi_s * torch.log(pi_s.clamp_min(1e-8))).sum(dim=-1)
                     tot_pol_sum += float(per_ce_searched.sum().item())
                     tot_ent_searched_sum += float(per_ent[searched].sum().item())
@@ -779,17 +1178,42 @@ def train_alphazero_step(
                     teacher_top1_hits += int((log_probs[is_teacher].argmax(dim=-1) == chosen[is_teacher]).sum().item())
                     teacher_n += n_t
 
-            # 3. Online unsearched policy update (Win-Only Positive-Advantage AWR + full KL trust region)
+            # 3. Online unsearched policy update (V6/V8 Two-Sided Privileged TD-Advantage AWR + Blunder Suppression + KL trust region)
             uns_mask = (~searched) & (~is_teacher) & pol_trainable
             if total_unsearched_pol > 0 and uns_mask.any():
                 expected_uns = max(1.0, bs * unsearched_pol_frac)
                 if awr_w > 0.0 or awr_kl_w > 0.0:
+                    use_oc_adv = oracle_td_awr_blend > 0.0
+                    eff_has_td_all = (has_oracle_adv & use_oc_adv) | (has_td_next & (awr_td_blend > 0.0))
+                    eff_step_adv_all = torch.where(has_oracle_adv, oracle_td_adv, td_step_adv) if use_oc_adv else td_step_adv
+                    eff_blend_all = torch.where(
+                        has_oracle_adv & use_oc_adv,
+                        torch.full_like(td_step_adv, oracle_td_awr_blend),
+                        torch.full_like(td_step_adv, awr_td_blend),
+                    )
                     if awr_win_only:
                         win_u = outcome_z[uns_mask] > 0
                         if win_u.any():
                             p_base_w = (0.5 * (nn_v_old[uns_mask][win_u] + 1.0)).clamp(0.05, 0.95)
-                            adv_w = (1.0 - p_base_w).clamp_min(0.0)
-                            awr_weights = torch.exp(adv_w / awr_beta).clamp(0.5, 5.0)
+                            adv_outcome = (1.0 - p_base_w).clamp_min(0.0)
+                            if awr_td_blend > 0.0 or use_oc_adv:
+                                has_td_w = eff_has_td_all[uns_mask][win_u]
+                                raw_td_adv_w = eff_step_adv_all[uns_mask][win_u]
+                                blend_w = eff_blend_all[uns_mask][win_u]
+                                adv_blended = (
+                                    (1.0 - blend_w) * adv_outcome
+                                    + blend_w * raw_td_adv_w.clamp(-1.0, 1.0)
+                                )
+                                adv_w = torch.where(has_td_w, adv_blended, adv_outcome)
+                                awr_weights = torch.exp(adv_w / awr_beta).clamp(0.15, 5.0)
+                                blunder_w = has_td_w & (raw_td_adv_w < awr_blunder_drop)
+                                if blunder_w.any():
+                                    awr_weights = torch.where(blunder_w, awr_weights * 0.25, awr_weights)
+                                if use_oc_adv:
+                                    oracle_adv_used_n += int(has_oracle_adv[uns_mask][win_u].sum().item())
+                            else:
+                                adv_w = adv_outcome
+                                awr_weights = torch.exp(adv_w / awr_beta).clamp(0.5, 5.0)
                             awr_weights = awr_weights / awr_weights.mean().clamp_min(1e-6)
                             per_nll_w = F.nll_loss(log_probs[uns_mask][win_u], chosen[uns_mask][win_u], reduction="none")
                             awr_nll = (awr_weights * per_nll_w).sum() / expected_uns
@@ -801,8 +1225,25 @@ def train_alphazero_step(
                     else:
                         win_01_u = (outcome_z[uns_mask] > 0).float()
                         p_base_u = (0.5 * (nn_v_old[uns_mask] + 1.0)).clamp(0.05, 0.95)
-                        adv_u = win_01_u - p_base_u
-                        awr_weights = torch.exp(adv_u / awr_beta).clamp(0.1, 5.0)
+                        adv_outcome_u = win_01_u - p_base_u
+                        if awr_td_blend > 0.0 or use_oc_adv:
+                            has_td_u = eff_has_td_all[uns_mask]
+                            raw_td_adv_u = eff_step_adv_all[uns_mask]
+                            blend_u = eff_blend_all[uns_mask]
+                            adv_blended_u = (
+                                (1.0 - blend_u) * adv_outcome_u
+                                + blend_u * raw_td_adv_u.clamp(-1.0, 1.0)
+                            )
+                            adv_u = torch.where(has_td_u, adv_blended_u, adv_outcome_u)
+                            awr_weights = torch.exp(adv_u / awr_beta).clamp(0.1, 5.0)
+                            blunder_u = has_td_u & (raw_td_adv_u < awr_blunder_drop)
+                            if blunder_u.any():
+                                awr_weights = torch.where(blunder_u, awr_weights * 0.25, awr_weights)
+                            if use_oc_adv:
+                                oracle_adv_used_n += int(has_oracle_adv[uns_mask].sum().item())
+                        else:
+                            adv_u = adv_outcome_u
+                            awr_weights = torch.exp(adv_u / awr_beta).clamp(0.1, 5.0)
                         awr_weights = awr_weights / awr_weights.mean().clamp_min(1e-6)
                         per_nll_u = F.nll_loss(log_probs[uns_mask], chosen[uns_mask], reduction="none")
                         awr_nll = (awr_weights * per_nll_u).sum() / expected_uns
@@ -906,6 +1347,14 @@ def train_alphazero_step(
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
+                if ema_shadow is not None:
+                    with torch.no_grad():
+                        for k, v in model.state_dict().items():
+                            if v.is_floating_point():
+                                ema_shadow[k].mul_(ema_decay).add_(v.detach().float(), alpha=1.0 - ema_decay)
+                            else:
+                                ema_shadow[k].copy_(v.detach())
+                    ema_steps += 1
 
             sample_n += bs
             tot_loss += float(loss.item()) * bs
@@ -952,11 +1401,21 @@ def train_alphazero_step(
             "ar_top1_acc": round(ar_hits / ar_steps_n, 4) if ar_steps_n > 0 else 0.0,
             "ar_steps": ar_steps_n,
             "value_loss": round(tot_val / max(1, val_active_n), 5) if val_active_n > 0 else 0.0,
+            "td_val_loss": round(tot_td_val_sum / td_val_n, 5) if td_val_n > 0 else 0.0,
+            "retrace_rho": round(tot_retrace_sum / retrace_n, 4) if retrace_n > 0 else 1.0,
             "aux_loss": round(tot_aux / sample_n, 5),
+            "calib_loss": round(tot_calib_sum / calib_steps, 5) if calib_steps > 0 else 0.0,
+            "self_win_pred_mean": round(self_win_pred_sum / self_win_pred_n, 4) if self_win_pred_n > 0 else 0.0,
             "delta_loss": round(tot_delta_sum / delta_n, 5) if delta_n > 0 else 0.0,
+            "belief_loss": round(tot_belief_sum / belief_n, 5) if belief_n > 0 else 0.0,
+            "belief_acc": round(belief_hits / belief_slots, 4) if belief_slots > 0 else 0.0,
+            "oracle_loss": round(tot_oracle_sum / oracle_n, 5) if oracle_n > 0 else 0.0,
+            "oracle_seat_acc": round(oracle_seat_hits / oracle_seat_n, 4) if oracle_seat_n > 0 else 0.0,
+            "oracle_adv_used": oracle_adv_used_n,
             "entropy": round(tot_ent_searched_sum / searched_n, 5) if searched_n > 0 else 0.0,
             "entropy_all": round(tot_ent_all_sum / sample_n, 5),
             "mcts_kl": round(tot_kl / searched_n, 5) if searched_n > 0 else 0.0,
+            "surprise_mult": round(tot_surprise_sum / surprise_n, 4) if surprise_n > 0 else 1.0,
             "mcts_top1_acc": round(mcts_top1_hits / searched_n, 4) if searched_n > 0 else 0.0,
             "seat_win_acc": round(seat_win_hits / seat_win_n, 4) if seat_win_n > 0 else 0.0,
             "delegate_prob": round(delegate_prob_sum / sample_n, 4),
@@ -1010,9 +1469,20 @@ def train_alphazero_step(
                     flush=True,
                 )
 
-    # Restore best validation weights if early-stopping/checkpointing tracked a superior epoch
+    # Restore best validation weights if early-stopping/checkpointing tracked a superior epoch;
+    # otherwise load V6 Polyak EMA shadow weights (when enabled) before final validation eval.
+    ema_applied = False
     if best_state is not None:
         model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
+    elif ema_shadow is not None and ema_steps > 0:
+        cur_sd = model.state_dict()
+        model.load_state_dict(
+            {
+                k: ema_shadow[k].to(device=cur_sd[k].device, dtype=cur_sd[k].dtype)
+                for k in cur_sd
+            }
+        )
+        ema_applied = True
 
     model.eval()
     val_metrics: dict[str, Any] | None = best_val_metrics
@@ -1035,6 +1505,7 @@ def train_alphazero_step(
         "batch_size": batch_size,
         "elapsed_sec": round(elapsed, 2),
         "eff_val_lambda": round(eff_val_lambda, 4),
+        "ema_applied": ema_applied,
         "dataset": ds_stats,
         "validation": val_metrics,
         "final": final,
@@ -1051,6 +1522,23 @@ def train_alphazero_step(
         if is_v5
         else ""
     )
+    v6_parts: list[str] = []
+    if policy_surprise_weight > 0.0:
+        v6_parts.append(f"surp={final['surprise_mult']:.2f}x")
+    if td_value_weight > 0.0:
+        td_s = f"td={final['td_val_loss']:.4f}"
+        if retrace_td and retrace_n > 0:
+            td_s += f"(rho={final['retrace_rho']:.2f})"
+        v6_parts.append(td_s)
+    if seat_prior_calib_weight > 0.0:
+        v6_parts.append(f"cal={final['calib_loss']:.5f}(p0={final['self_win_pred_mean']:.3f})")
+    if is_v5 and w_aux_belief > 0.0 and belief_n > 0:
+        v6_parts.append(f"bel={final['belief_loss']:.4f}(acc={final['belief_acc']*100:.1f}%)")
+    if is_v5 and oracle_critic_weight > 0.0 and oracle_n > 0:
+        v6_parts.append(f"orc={final['oracle_loss']:.4f}(acc={final['oracle_seat_acc']*100:.1f}%)")
+    if ema_applied:
+        v6_parts.append(f"ema={ema_decay:.3f}")
+    v6_str = (" " + " ".join(v6_parts)) if v6_parts else ""
     val_str = (
         f" | VAL(g={val_metrics['val_games']} seat_acc={val_metrics['val_seat_win_acc']*100:.1f}% "
         f"v_gap={val_metrics['val_v_gap']:+.3f} val_loss={val_metrics['val_value_loss']:.4f}"
@@ -1061,7 +1549,7 @@ def train_alphazero_step(
     )
     print(
         f"[train:{model.model_format}] device={dev}({result['amp']},bs={batch_size}) | {elapsed:.1f}s | loss={final['loss']:.4f} "
-        f"(pol={final['policy_loss']:.4f},{bc_str} awr={final['awr_loss']:.4f}, val={final['value_loss']:.4f}, aux={final['aux_loss']:.4f}{v5_str}) | "
+        f"(pol={final['policy_loss']:.4f},{bc_str} awr={final['awr_loss']:.4f}, val={final['value_loss']:.4f}, aux={final['aux_loss']:.4f}{v5_str}{v6_str}) | "
         f"mcts_top1={final['mcts_top1_acc']*100:.1f}% seat_acc={final['seat_win_acc']*100:.1f}% | "
         f"pri(del={final['priority_delegate']*100:.1f}%,pass={final['priority_pass']*100:.1f}%) "
         f"atk(nat={final['attack_native']*100:.1f}%) blk(nat={final['block_native']*100:.1f}%) "

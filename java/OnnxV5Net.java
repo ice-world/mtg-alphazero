@@ -32,9 +32,40 @@ public final class OnnxV5Net implements AutoCloseable {
     public final int oppDim;
     public final int entityDim;
     public final int actionDim;
+    public final int beliefDim;
     public final int hiddenDim;
     public final int numLayers;
     public final int numHeads;
+
+    private static final int ENC_CACHE_CAP = Integer.getInteger("az.onnx.encCacheCap", 16);
+
+    private static final class CachedEnc {
+        final long hash;
+        final float[] gBuf, oBuf, aBuf, eBuf;
+        final int nEnt;
+        final EncodedV5 encoded;
+
+        CachedEnc(long hash, float[] gBuf, float[] oBuf, float[] aBuf, float[] eBuf, int nEnt, EncodedV5 encoded) {
+            this.hash = hash;
+            this.gBuf = gBuf;
+            this.oBuf = oBuf;
+            this.aBuf = aBuf;
+            this.eBuf = eBuf;
+            this.nEnt = nEnt;
+            this.encoded = encoded;
+        }
+
+        boolean matches(long h, float[] g, float[] o, float[] a, float[] e, int ne) {
+            return this.hash == h && this.nEnt == ne
+                && java.util.Arrays.equals(this.gBuf, g)
+                && java.util.Arrays.equals(this.oBuf, o)
+                && java.util.Arrays.equals(this.aBuf, a)
+                && java.util.Arrays.equals(this.eBuf, e);
+        }
+    }
+
+    private final ThreadLocal<java.util.ArrayDeque<CachedEnc>> encCache =
+        ThreadLocal.withInitial(() -> new java.util.ArrayDeque<>(Math.max(4, ENC_CACHE_CAP)));
 
     public static final class EncodedV5 {
         public final float[] seatsFlat;      // [4 * D]
@@ -46,6 +77,7 @@ public final class OnnxV5Net implements AutoCloseable {
         public final float[] initArCtx;      // [D]
         public final double[] seatWinProbs;  // [4]
         public final double value;
+        public final double[][] oppBeliefProbs; // [oppSlots][beliefDim] (zero-padded if legacy 7-output ONNX)
 
         EncodedV5(
             float[] seatsFlat,
@@ -56,7 +88,8 @@ public final class OnnxV5Net implements AutoCloseable {
             int numEntities,
             float[] initArCtx,
             double[] seatWinProbs,
-            double value
+            double value,
+            double[][] oppBeliefProbs
         ) {
             this.seatsFlat = seatsFlat;
             this.tableCtx = tableCtx;
@@ -67,6 +100,7 @@ public final class OnnxV5Net implements AutoCloseable {
             this.initArCtx = initArCtx;
             this.seatWinProbs = seatWinProbs;
             this.value = value;
+            this.oppBeliefProbs = oppBeliefProbs;
         }
     }
 
@@ -97,6 +131,7 @@ public final class OnnxV5Net implements AutoCloseable {
         this.oppDim = manifest.get("opp_dim").getAsInt();
         this.entityDim = manifest.get("entity_dim").getAsInt();
         this.actionDim = manifest.get("action_dim").getAsInt();
+        this.beliefDim = manifest.has("belief_dim") ? manifest.get("belief_dim").getAsInt() : 3;
         this.hiddenDim = manifest.get("hidden_dim").getAsInt();
         this.numLayers = manifest.has("num_layers") ? manifest.get("num_layers").getAsInt() : 4;
         this.numHeads = manifest.has("num_heads") ? manifest.get("num_heads").getAsInt() : 8;
@@ -126,6 +161,18 @@ public final class OnnxV5Net implements AutoCloseable {
         } catch (OrtException ex) {
             throw new IllegalStateException("Failed to initialize ONNX Runtime V5 sessions for " + manifestPath, ex);
         }
+    }
+
+    private static long hashBuffers(float[] g, float[] o, float[] a, float[] e, int nEnt) {
+        long h = 0x9E3779B97F4A7C15L ^ nEnt;
+        for (float v : g) h = (h ^ Float.floatToRawIntBits(v)) * 0xBF58476D1CE4E5B9L;
+        for (float v : o) h = (h ^ Float.floatToRawIntBits(v)) * 0x94D049BB133111EBL;
+        for (float v : a) h = (h ^ Float.floatToRawIntBits(v)) * 0xBF58476D1CE4E5B9L;
+        int stride = Math.max(1, e.length / 64);
+        for (int i = 0; i < e.length; i += stride) {
+            h = (h ^ Float.floatToRawIntBits(e[i])) * 0x94D049BB133111EBL;
+        }
+        return h ^ (h >>> 31);
     }
 
     public EncodedV5 encode(EdhFeatures.Observation obs) {
@@ -168,6 +215,18 @@ public final class OnnxV5Net implements AutoCloseable {
             }
         }
 
+        long h = 0L;
+        java.util.ArrayDeque<CachedEnc> cache = null;
+        if (ENC_CACHE_CAP > 0) {
+            h = hashBuffers(gBuf, oBuf, aliveBuf, eBuf, nEnt);
+            cache = encCache.get();
+            for (CachedEnc ce : cache) {
+                if (ce.matches(h, gBuf, oBuf, aliveBuf, eBuf, nEnt)) {
+                    return ce.encoded;
+                }
+            }
+        }
+
         OrtEnvironment e = env();
         try (
             OnnxTensor tG = OnnxTensor.createTensor(e, FloatBuffer.wrap(gBuf), new long[] {1, globalDim});
@@ -196,10 +255,148 @@ public final class OnnxV5Net implements AutoCloseable {
                 for (int i = 0; i < Math.min(4, probsF.length); i++) probs[i] = probsF[i];
                 double val = valF.length > 0 ? valF[0] : 0.0;
 
-                return new EncodedV5(seatsFlat, tableCtx, entHFlat, entMean, emBuf, nEnt, initArCtx, probs, val);
+                double[][] beliefProbs = new double[oppSlots][beliefDim];
+                if (res.size() >= 8) {
+                    float[] bF = flattenFloatTensor((OnnxTensor) res.get(7));
+                    int bCols = bF.length >= oppSlots * beliefDim ? beliefDim : Math.max(1, bF.length / Math.max(1, oppSlots));
+                    for (int s = 0; s < oppSlots; s++) {
+                        for (int k = 0; k < Math.min(beliefDim, bCols); k++) {
+                            int idx = s * bCols + k;
+                            if (idx < bF.length) beliefProbs[s][k] = bF[idx];
+                        }
+                    }
+                }
+
+                EncodedV5 out = new EncodedV5(seatsFlat, tableCtx, entHFlat, entMean, emBuf, nEnt, initArCtx, probs, val, beliefProbs);
+                if (cache != null) {
+                    if (cache.size() >= ENC_CACHE_CAP) cache.removeFirst();
+                    cache.addLast(new CachedEnc(h, gBuf, oBuf, aliveBuf, eBuf, nEnt, out));
+                }
+                return out;
             }
         } catch (OrtException ex) {
             throw new IllegalStateException("ONNX V5 encoder inference failed", ex);
+        }
+    }
+
+    /** V8 Batched ONNX encoder evaluation (B >= 1): pads entities to maxE for high SIMD throughput in MCTS leaf batches. */
+    public EncodedV5[] encodeBatch(List<EdhFeatures.Observation> batch) {
+        int bsz = batch != null ? batch.size() : 0;
+        if (bsz <= 0) return new EncodedV5[0];
+        if (bsz == 1) return new EncodedV5[] {encode(batch.get(0))};
+
+        int maxE = 1;
+        for (EdhFeatures.Observation obs : batch) {
+            if (obs != null && obs.entities != null && obs.entities.length > maxE) {
+                maxE = obs.entities.length;
+            }
+        }
+
+        float[] gBuf = new float[bsz * globalDim];
+        float[] oBuf = new float[bsz * oppSlots * oppDim];
+        float[] aBuf = new float[bsz * 4];
+        float[] eBuf = new float[bsz * maxE * entityDim];
+        float[] emBuf = new float[bsz * maxE];
+
+        for (int b = 0; b < bsz; b++) {
+            EdhFeatures.Observation obs = batch.get(b);
+            if (obs == null) {
+                for (int i = 0; i < 4; i++) aBuf[b * 4 + i] = 1.0f;
+                continue;
+            }
+            if (obs.globalState != null) {
+                int lim = Math.min(globalDim, obs.globalState.length);
+                int off = b * globalDim;
+                for (int i = 0; i < lim; i++) gBuf[off + i] = (float) obs.globalState[i];
+            }
+            if (obs.opponents != null) {
+                int bOff = b * oppSlots * oppDim;
+                for (int s = 0; s < Math.min(oppSlots, obs.opponents.length); s++) {
+                    double[] row = obs.opponents[s];
+                    if (row == null) continue;
+                    int lim = Math.min(oppDim, row.length);
+                    int off = bOff + s * oppDim;
+                    for (int j = 0; j < lim; j++) oBuf[off + j] = (float) row[j];
+                }
+            }
+            if (obs.seatAlive != null) {
+                for (int i = 0; i < Math.min(4, obs.seatAlive.length); i++) aBuf[b * 4 + i] = (float) obs.seatAlive[i];
+            } else {
+                for (int i = 0; i < 4; i++) aBuf[b * 4 + i] = 1.0f;
+            }
+            if (obs.entities != null && obs.entities.length > 0) {
+                int eBase = b * maxE * entityDim;
+                int mBase = b * maxE;
+                for (int i = 0; i < obs.entities.length; i++) {
+                    emBuf[mBase + i] = 1.0f;
+                    double[] row = obs.entities[i];
+                    if (row == null) continue;
+                    int lim = Math.min(entityDim, row.length);
+                    int off = eBase + i * entityDim;
+                    for (int j = 0; j < lim; j++) eBuf[off + j] = (float) row[j];
+                }
+            }
+        }
+
+        OrtEnvironment e = env();
+        try (
+            OnnxTensor tG = OnnxTensor.createTensor(e, FloatBuffer.wrap(gBuf), new long[] {bsz, globalDim});
+            OnnxTensor tO = OnnxTensor.createTensor(e, FloatBuffer.wrap(oBuf), new long[] {bsz, oppSlots, oppDim});
+            OnnxTensor tA = OnnxTensor.createTensor(e, FloatBuffer.wrap(aBuf), new long[] {bsz, 4});
+            OnnxTensor tE = OnnxTensor.createTensor(e, FloatBuffer.wrap(eBuf), new long[] {bsz, maxE, entityDim});
+            OnnxTensor tM = OnnxTensor.createTensor(e, FloatBuffer.wrap(emBuf), new long[] {bsz, maxE})
+        ) {
+            Map<String, OnnxTensor> inputs = new HashMap<>(8);
+            inputs.put("global_state", tG);
+            inputs.put("opponents", tO);
+            inputs.put("seat_alive", tA);
+            inputs.put("entities", tE);
+            inputs.put("entity_mask", tM);
+
+            try (OrtSession.Result res = encoderSession.run(inputs)) {
+                float[] seatsAll = flattenFloatTensor((OnnxTensor) res.get(0));
+                float[] tableAll = flattenFloatTensor((OnnxTensor) res.get(1));
+                float[] entHAll = flattenFloatTensor((OnnxTensor) res.get(2));
+                float[] entMAll = flattenFloatTensor((OnnxTensor) res.get(3));
+                float[] initArAll = flattenFloatTensor((OnnxTensor) res.get(4));
+                float[] probsAll = flattenFloatTensor((OnnxTensor) res.get(5));
+                float[] valAll = flattenFloatTensor((OnnxTensor) res.get(6));
+                float[] belAll = res.size() >= 8 ? flattenFloatTensor((OnnxTensor) res.get(7)) : null;
+
+                EncodedV5[] outs = new EncodedV5[bsz];
+                int seatsStride = 4 * hiddenDim;
+                int entStride = maxE * hiddenDim;
+                int belStride = oppSlots * beliefDim;
+                for (int b = 0; b < bsz; b++) {
+                    float[] seatsFlat = new float[seatsStride];
+                    System.arraycopy(seatsAll, b * seatsStride, seatsFlat, 0, seatsStride);
+                    float[] tableCtx = new float[hiddenDim];
+                    System.arraycopy(tableAll, b * hiddenDim, tableCtx, 0, hiddenDim);
+                    float[] entHFlat = new float[entStride];
+                    System.arraycopy(entHAll, b * entStride, entHFlat, 0, entStride);
+                    float[] entMean = new float[hiddenDim];
+                    System.arraycopy(entMAll, b * hiddenDim, entMean, 0, hiddenDim);
+                    float[] maskSlice = new float[maxE];
+                    System.arraycopy(emBuf, b * maxE, maskSlice, 0, maxE);
+                    float[] initAr = new float[hiddenDim];
+                    System.arraycopy(initArAll, b * hiddenDim, initAr, 0, hiddenDim);
+                    double[] probs = new double[4];
+                    for (int i = 0; i < 4; i++) probs[i] = probsAll[b * 4 + i];
+                    double val = valAll[b];
+                    double[][] beliefProbs = new double[oppSlots][beliefDim];
+                    if (belAll != null && belAll.length >= (b + 1) * belStride) {
+                        for (int s = 0; s < oppSlots; s++) {
+                            for (int k = 0; k < beliefDim; k++) {
+                                beliefProbs[s][k] = belAll[b * belStride + s * beliefDim + k];
+                            }
+                        }
+                    }
+                    outs[b] = new EncodedV5(seatsFlat, tableCtx, entHFlat, entMean, maskSlice, maxE, initAr, probs, val, beliefProbs);
+                }
+                return outs;
+            }
+        } catch (OrtException ex) {
+            throw new IllegalStateException("ONNX V5 batched encoder inference failed", ex);
         }
     }
 

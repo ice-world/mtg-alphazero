@@ -59,7 +59,7 @@ DEFAULT_STUDIO_SESSIONS_DIR = REPO_ROOT / ".runtime" / "studio_sessions"
 
 
 def _load_default_mcts_cfg() -> dict[str, Any]:
-    for fname in ("v5.json", "default.json"):
+    for fname in ("v8.json", "commander_4p.json", "v7.json", "v6.json", "v5.json", "default.json"):
         cfg_path = REPO_ROOT / "configs" / fname
         if cfg_path.is_file():
             try:
@@ -319,8 +319,10 @@ class StudioState:
         stack_sims = max(2, min(24, int(req.get("stack_sims", 16 if deep_think else max(4, sims // 2)))))
         own_stack_sims = max(0, min(24, int(req.get("own_stack_sims", 12 if deep_think else 6))))
         end_step_sims = max(0, min(24, int(req.get("end_step_sims", 12 if deep_think else 6))))
+        upkeep_sims = max(0, min(24, int(req.get("upkeep_sims", 10 if deep_think else 6))))
+        combat_begin_sims = max(0, min(24, int(req.get("combat_begin_sims", 10 if deep_think else 6))))
         opp_lookahead = float(req.get("opp_turn_lookahead_prob", 1.0 if deep_think else 0.25))
-        nn_val_w = max(0.0, min(1.0, float(req.get("nn_value_weight", 0.20))))
+        nn_val_w = max(0.0, min(1.0, float(req.get("nn_value_weight", 0.30))))
         seed = int(req.get("seed") if req.get("seed") is not None else random.randint(100000, 99999999))
         timeout_sec = max(60, min(1800, int(req.get("timeout_sec", 900 if deep_think else 600))))
 
@@ -364,11 +366,14 @@ class StudioState:
             {
                 "enabled": use_mcts,
                 "sims": sims,
+                "playout_cap_full_prob": 1.0,
                 "attack_sims": attack_sims,
                 "block_sims": block_sims,
                 "stack_sims": stack_sims,
                 "own_stack_sims": own_stack_sims,
                 "end_step_sims": end_step_sims,
+                "upkeep_sims": upkeep_sims,
+                "combat_begin_sims": combat_begin_sims,
                 "combo_max_depth": 6,
                 "beam_width": 4 if deep_think else 3,
                 "opp_turn_lookahead_prob": opp_lookahead,
@@ -1182,7 +1187,7 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
           <span style="font-size:12px;font-weight:700;">☁️ 云端自动追新源</span>
           <select id="syncSourceSelect" class="inp" style="width:auto;padding:3px 7px;font-size:12px;">
-            <option value="github_release" selected>🐙 GitHub Release（推荐·自动追 V5）</option>
+            <option value="github_release" selected>🐙 GitHub Release（推荐·自动追 V8.2）</option>
             <option value="gdrive">📁 Google Drive 分享链接</option>
           </select>
         </div>
@@ -1190,7 +1195,7 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
         <div id="ghSyncBox" style="display:flex;flex-direction:column;gap:5px;">
           <div style="display:flex;gap:5px;">
             <input id="ghRepoInput" class="inp" style="flex:1.4;" placeholder="owner/repo (如 ice-world/mtg-alphazero)" />
-            <input id="ghTagInput" class="inp" style="flex:0.8;" placeholder="v5-latest" />
+            <input id="ghTagInput" class="inp" style="flex:0.8;" placeholder="v0.3.0" />
             <button id="ghSyncBtn" class="tb-btn tb-btn-pri">同步最新</button>
           </div>
           <input id="ghTokenInput" type="password" class="inp" placeholder="可选 GitHub PAT（本机 git/gh 已登录可留空，自动免密复用）" autocomplete="off" />
@@ -1212,7 +1217,7 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <label class="tb-btn" style="flex:1;justify-content:center;">
-            📤 或直接上传本机 .json / .zip(V5 ONNX) / .pt 权重
+            📤 或直接上传本机 .json / .zip(V5/V7/V8 ONNX) / .pt 权重
             <input id="weightFileInput" type="file" accept=".json,.zip,.pt" style="display:none;" />
           </label>
         </div>
@@ -1537,8 +1542,8 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   let syncCfg = {
     source_type: 'github_release',
     github_repo: 'ice-world/mtg-alphazero',
-    github_tag: 'v5-latest',
-    github_asset: 'champion_v5_onnx.zip',
+    github_tag: 'v0.3.0',
+    github_asset: 'champion_v8_onnx.zip',
     has_github_token: false,
     github_auth_ready: false,
     github_auth_source: 'none',
@@ -1586,7 +1591,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
       const authTag = syncCfg.github_auth_ready
         ? (syncCfg.github_auth_source === 'saved' ? ' · 已存PAT' : ' · 本机免密')
         : '';
-      line.textContent = `🐙 ${syncCfg.github_tag || 'v5-latest'}${itStr}${authTag}${tmStr}`;
+      line.textContent = `🐙 ${syncCfg.github_tag || 'v0.3.0'}${itStr}${authTag}${tmStr}`;
     } else if (syncCfg.gdrive_url) {
       line.textContent = `☁️ Drive 已绑定${itStr}${tmStr}`;
     } else {
@@ -1640,10 +1645,10 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   async function loadWeights(preferPath) {
     if (IS_PREVIEW) {
       weights = [
-        { path: 'github://champion_v5-latest.json', name: 'champion_v5-latest.json', label: 'champion_v5-latest.json [Iter 5]', group: 'imported', format: 'alphazero_v5_onnx', hidden_dim: 192, iteration: 5, val_seat_win_acc: 0.5486, size_kb: 12503.4 },
+        { path: 'github://champion_v0.3.0.json', name: 'champion_v0.3.0.json', label: 'champion_v0.3.0.json [Iter 5]', group: 'imported', format: 'alphazero_v5_onnx', hidden_dim: 192, iteration: 5, val_seat_win_acc: 0.5486, size_kb: 12503.4 },
         { path: 'gdrive://pretrain_v4.json', name: 'pretrain_v4.json', label: 'pretrain_v4.json [Iter 0]', group: 'imported', format: 'alphazero_v4_entity', hidden_dim: 64, iteration: 0, val_seat_win_acc: 0.541, size_kb: 1418.2 },
       ];
-      syncCfg = { source_type: 'github_release', github_repo: 'ice-world/mtg-alphazero', github_tag: 'v5-latest', github_auth_ready: true, github_auth_source: 'git_credential', gdrive_url: '', auto_sync: true, last_synced_at: Math.floor(Date.now() / 1000), last_path: 'github://champion_v5-latest.json', last_name: 'champion_v5-latest.json', last_iteration: 5 };
+      syncCfg = { source_type: 'github_release', github_repo: 'ice-world/mtg-alphazero', github_tag: 'v0.3.0', github_auth_ready: true, github_auth_source: 'git_credential', gdrive_url: '', auto_sync: true, last_synced_at: Math.floor(Date.now() / 1000), last_path: 'github://champion_v0.3.0.json', last_name: 'champion_v0.3.0.json', last_iteration: 5 };
       renderSyncMeta();
       renderWeightsList(preferPath);
       return;
@@ -1669,11 +1674,11 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     } = opts || {};
     const effSrc = sourceType || $('syncSourceSelect').value || syncCfg.source_type || 'github_release';
     if (IS_PREVIEW) {
-      const w = { path: 'github://champion_v5-latest.json', name: 'champion_v5-latest.json', label: 'champion_v5-latest.json [Iter 5]', group: 'imported', format: 'alphazero_v5_onnx', hidden_dim: 192, iteration: 5, val_seat_win_acc: 0.5486, size_kb: 12503.4 };
+      const w = { path: 'github://champion_v0.3.0.json', name: 'champion_v0.3.0.json', label: 'champion_v0.3.0.json [Iter 5]', group: 'imported', format: 'alphazero_v5_onnx', hidden_dim: 192, iteration: 5, val_seat_win_acc: 0.5486, size_kb: 12503.4 };
       syncCfg.last_synced_at = Math.floor(Date.now() / 1000);
       renderSyncMeta();
       renderWeightsList(w.path);
-      showMsg('weightStatusMsg', '✅ （演示模式）已模拟自动同步 GitHub Release 最新权重 <strong>champion_v5-latest.json [Iter 5]</strong>；本机运行 `mtg-alphazero studio` 会真实自动追踪最新轮次！', false);
+      showMsg('weightStatusMsg', '✅ （演示模式）已模拟自动同步 GitHub Release 最新权重 <strong>champion_v0.3.0.json [Iter 5]</strong>；本机运行 `mtg-alphazero studio` 会真实自动追踪最新轮次！', false);
       return { ok: true, weight: w, updated: true };
     }
     let payload = {
@@ -1690,7 +1695,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
       payload.url = url || targetUrl;
     } else {
       const repoVal = (githubRepo || $('ghRepoInput').value.trim() || syncCfg.github_repo || 'ice-world/mtg-alphazero').trim();
-      const tagVal = (githubTag || $('ghTagInput').value.trim() || syncCfg.github_tag || 'v5-latest').trim();
+      const tagVal = (githubTag || $('ghTagInput').value.trim() || syncCfg.github_tag || 'v0.3.0').trim();
       const tokVal = (githubToken !== null ? githubToken : $('ghTokenInput').value.trim());
       payload.github_repo = repoVal;
       payload.github_tag = tagVal;

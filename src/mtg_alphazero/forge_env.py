@@ -685,6 +685,7 @@ def build_overlay(forge_dir: str | Path | None = None, force_cp: bool = False) -
     overlay_sources = [
         JAVA_DIR / "OracleTextEncoder.java",
         JAVA_DIR / "EdhFeatures.java",
+        JAVA_DIR / "BeliefDeterminizer.java",
         JAVA_DIR / "OnnxV5Net.java",
         JAVA_DIR / "AlphaZeroNet.java",
         JAVA_DIR / "V5TacticalTeacher.java",

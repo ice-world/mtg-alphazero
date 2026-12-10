@@ -53,6 +53,134 @@ public final class EdhFeatures {
     public static final int V5_ACTION_DIM = 56;
     public static final int V5_AUX_DELTA_DIM = 8;
 
+    // V8 Schema constants (aligned 1-to-1 with src/mtg_alphazero/features.py)
+    public static final int V8_OPP_DIM = 26;
+    public static final int V7_BELIEF_DIM = 3;
+    public static final int V8_BELIEF_DIM = 6;
+
+    // V8 100%-PUBLIC per-game opponent behavioral history (NEVER reads hidden hands or library order!)
+    private static int pubHistLastTurn = -1;
+    private static int pubHistLastActiveSeat = -1;
+    private static final int[] pubConsecOpenManaPasses = new int[4];
+    private static final int[] pubCurTurnSpells = new int[4];
+    private static final int[] pubPrevTurnSpells = new int[4];
+    private static final int[] pubLastOpenMana = new int[4];
+    private static final int[][] pubTargetedTurn = new int[4][4];
+
+    static {
+        resetPublicHistory();
+    }
+
+    /** Reset strictly public per-game behavioral history at the start of each live EDH game. */
+    public static void resetPublicHistory() {
+        pubHistLastTurn = -1;
+        pubHistLastActiveSeat = -1;
+        Arrays.fill(pubConsecOpenManaPasses, 0);
+        Arrays.fill(pubCurTurnSpells, 0);
+        Arrays.fill(pubPrevTurnSpells, 0);
+        Arrays.fill(pubLastOpenMana, 0);
+        for (int i = 0; i < 4; i++) {
+            Arrays.fill(pubTargetedTurn[i], -1);
+        }
+    }
+
+    /** Record a strictly public hostile action (attack or stack targeting) from actorSeat to victimSeat on `turn`. */
+    public static void recordPublicTarget(int actorSeat, int victimSeat, int turn) {
+        if (actorSeat >= 0 && actorSeat < 4 && victimSeat >= 0 && victimSeat < 4 && actorSeat != victimSeat) {
+            if (turn > pubTargetedTurn[actorSeat][victimSeat]) {
+                pubTargetedTurn[actorSeat][victimSeat] = turn;
+            }
+        }
+    }
+
+    /**
+     * Update strictly player-visible per-game public opponent behavior history from live Game state.
+     * No-op on simulation copies so MCTS rollouts never mutate live game tracking.
+     */
+    public static void observePublicGameState(Game g) {
+        if (g == null || g.isSimulationCopy() || g.getPhaseHandler() == null) return;
+        List<Player> reg = g.getRegisteredPlayers();
+        if (reg == null || reg.size() < 2 || reg.size() > 4) return;
+        int turn = g.getPhaseHandler().getTurn();
+        Player active = g.getPhaseHandler().getPlayerTurn();
+        int actSeat = active != null ? reg.indexOf(active) : -1;
+
+        if (actSeat >= 0 && actSeat < 4) {
+            if (pubHistLastActiveSeat >= 0 && pubHistLastActiveSeat < 4
+                && (actSeat != pubHistLastActiveSeat || turn != pubHistLastTurn)) {
+                int prev = pubHistLastActiveSeat;
+                pubPrevTurnSpells[prev] = pubCurTurnSpells[prev];
+                if (pubLastOpenMana[prev] >= 2 && pubCurTurnSpells[prev] <= 1) {
+                    pubConsecOpenManaPasses[prev] = Math.min(8, pubConsecOpenManaPasses[prev] + 1);
+                } else {
+                    pubConsecOpenManaPasses[prev] = 0;
+                }
+                pubCurTurnSpells[actSeat] = 0;
+            }
+            pubHistLastTurn = turn;
+            pubHistLastActiveSeat = actSeat;
+
+            // Count strictly public spells cast by active player this turn
+            if (g.getStack() != null && g.getStack().getSpellsCastThisTurn() != null) {
+                int castByActive = 0;
+                for (SpellAbility castSa : g.getStack().getSpellsCastThisTurn()) {
+                    if (castSa != null && castSa.getActivatingPlayer() == active) {
+                        castByActive++;
+                    }
+                }
+                if (castByActive > pubCurTurnSpells[actSeat]) {
+                    pubCurTurnSpells[actSeat] = castByActive;
+                }
+            }
+            // Track active player's public untapped mana sources (for open-mana pass detection at turn end)
+            if (active != null && !active.hasLost() && active.isInGame()) {
+                int openSources = 0;
+                for (Card c : active.getCardsIn(ZoneType.Battlefield)) {
+                    if (!c.isTapped() && (c.isLand() || !c.getManaAbilities().isEmpty())) {
+                        openSources++;
+                    }
+                }
+                pubLastOpenMana[actSeat] = openSources;
+            }
+        }
+
+        // Scan strictly public Stack for hostile targeting between seats
+        if (g.getStack() != null) {
+            for (SpellAbilityStackInstance si : g.getStack()) {
+                SpellAbility sa = si != null ? si.getSpellAbility() : null;
+                if (sa == null) continue;
+                Player caster = sa.getActivatingPlayer();
+                int casterSeat = caster != null ? reg.indexOf(caster) : -1;
+                if (casterSeat < 0 || casterSeat >= reg.size()) continue;
+                for (int v = 0; v < reg.size(); v++) {
+                    if (v == casterSeat) continue;
+                    Player vp = reg.get(v);
+                    if (vp != null && stackTargetsPlayerOrOwned(sa, vp)) {
+                        recordPublicTarget(casterSeat, v, turn);
+                    }
+                }
+            }
+        }
+
+        // Scan strictly public Combat assignments for hostile attacks between seats
+        Combat combat = g.getPhaseHandler().getCombat();
+        if (combat != null) {
+            Player atkPlayer = combat.getAttackingPlayer();
+            int atkSeat = atkPlayer != null ? reg.indexOf(atkPlayer) : -1;
+            if (atkSeat >= 0 && atkSeat < 4) {
+                for (Card atk : combat.getAttackers()) {
+                    GameObject def = combat.getDefenderByAttacker(atk);
+                    Player defPlayer = def instanceof Player dp ? dp
+                        : (def instanceof Card dc ? dc.getController() : null);
+                    int defSeat = defPlayer != null ? reg.indexOf(defPlayer) : -1;
+                    if (defSeat >= 0 && defSeat < 4 && defSeat != atkSeat) {
+                        recordPublicTarget(atkSeat, defSeat, turn);
+                    }
+                }
+            }
+        }
+    }
+
     public static final int ZONE_BATTLEFIELD = 0;
     public static final int ZONE_OWN_HAND = 1;
     public static final int ZONE_STACK = 2;
@@ -103,6 +231,8 @@ public final class EdhFeatures {
         public final int[] entityCardIds;    // [E] Forge card IDs (or negative synthetic IDs for modes)
         public final int maxOppPower;
         public final int maxOppLife;
+        /** Optional V6 live NN 4-seat win probabilities [self, opp1, opp2, opp3] derived strictly from visible state. */
+        public double[] nnSeatWinProbs;
 
         public Observation(double[] globalState, double[][] opponents, double[] seatAlive, int maxOppPower, int maxOppLife) {
             this(globalState, opponents, seatAlive, new double[0][0], new int[0], maxOppPower, maxOppLife);
@@ -690,17 +820,134 @@ public final class EdhFeatures {
                 String dest = part.getParamOrDefault("Destination", "");
                 if (dest.contains("Exile") || dest.contains("Graveyard")) e[29] = 1.0;
             }
-            if (oneOf(api, "Destroy", "DestroyAll", "Exile", "DealDamage", "DamageAll", "Sacrifice", "SacrificeAll", "Fight")) e[29] = 1.0;
+            if (oneOf(api, "Destroy", "DestroyAll", "Exile", "DealDamage", "DamageAll", "Sacrifice", "SacrificeAll", "Fight", "Tap", "GainControl")) e[29] = 1.0;
             if (oneOf(api, "Mana", "Untap", "UntapAll")) e[30] = 1.0;
             if (oneOf(api, "Token", "CopyPermanent", "Clone")) {
                 e[31] = 1.0;
                 if ("CopyPermanent".equals(api)) e[22] = 1.0;
             }
             if (oneOf(api, "Mill")) e[32] = 1.0;
-            if (oneOf(api, "Pump", "PumpAll", "PutCounter", "PutCounterAll", "Attach", "Proliferate")) e[33] = 1.0;
+            if ("Attach".equals(api) && isDebuffAura(sa.getHostCard(), part)) {
+                e[29] = 1.0;
+            } else if ("Pump".equals(api) && (part.getParamOrDefault("NumDef", "").startsWith("-") || part.getParamOrDefault("NumAtt", "").startsWith("-"))) {
+                e[29] = 1.0;
+            } else if (oneOf(api, "Pump", "PumpAll", "PutCounter", "PutCounterAll", "Attach", "Proliferate")) {
+                e[33] = 1.0;
+            }
             if (oneOf(api, "Counter", "Protection", "Regenerate", "PreventDamage")) e[34] = 1.0;
             if (oneOf(api, "LoseLife", "Drain", "GainLife")) e[35] = 1.0;
         }
+    }
+
+    /** V6: Classify whether an Aura/Attach ability is a lockdown/debuff/removal/theft/curse Aura rather than a friendly buff. */
+    public static boolean isDebuffAura(Card c, SpellAbility sa) {
+        if (c == null) return false;
+        boolean isAura = c.isAura() || (sa != null && sa.getApi() != null && "Attach".equals(sa.getApi().name()) && !sa.isEquip());
+        if (!isAura) return false;
+        if (c.isCurse()) return true;
+        if (sa != null) {
+            String aiLogic = sa.getParamOrDefault("AILogic", "").toLowerCase(Locale.ROOT);
+            if (aiLogic.contains("curse") || aiLogic.contains("debuff") || aiLogic.contains("control") || aiLogic.contains("pacif")) {
+                return true;
+            }
+            String valid = sa.getParamOrDefault("ValidTgts", "").toLowerCase(Locale.ROOT);
+            if (valid.contains("oppctrl") || valid.contains("opponent")) {
+                return true;
+            }
+        }
+        for (StaticAbility st : c.getStaticAbilities()) {
+            String mode = st.getParamOrDefault("Mode", "");
+            String addHidden = st.getParamOrDefault("AddHiddenKeyword", "").toLowerCase(Locale.ROOT);
+            String addPow = st.getParamOrDefault("AddPower", "");
+            String addTgh = st.getParamOrDefault("AddToughness", "");
+            if ("CantAttack".equals(mode) || "CantBlock".equals(mode) || "CantAttackBlock".equals(mode)
+                || "CantActivate".equals(mode) || "GainControl".equals(mode)) {
+                return true;
+            }
+            if (st.hasParam("RemoveAllAbilities") || st.hasParam("RemoveCardTypes")
+                || addHidden.contains("doesn't untap") || addHidden.contains("can't attack") || addHidden.contains("can't block")) {
+                return true;
+            }
+            if (addPow.startsWith("-") || addTgh.startsWith("-")) {
+                return true;
+            }
+        }
+        String oracle = c.getOracleText();
+        if (oracle != null) {
+            String low = oracle.toLowerCase(Locale.ROOT);
+            if (low.contains("loses all abilities")
+                || low.contains("can't attack")
+                || low.contains("can't block")
+                || low.contains("doesn't untap")
+                || low.contains("you control enchanted")
+                || low.contains("enchanted creature gets -")
+                || low.contains("enchanted permanent is a")
+                || low.contains("enchanted creature is a")
+                || low.contains("has base power and toughness 0/")
+                || low.contains("has base power and toughness 1/1")
+                || low.contains("activated abilities can't be activated")
+                || low.contains("enchant player")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** V6: Identify net-positive or cheap fast-mana rocks/rituals (e.g. Sol Ring, Mana Vault, Arcane Signet, Dark Ritual). */
+    public static boolean isNetPositiveFastMana(SpellAbility sa) {
+        if (sa == null || !sa.isSpell() || sa.getHostCard() == null) return false;
+        Card c = sa.getHostCard();
+        if (c.isLand()) return false;
+        int cmc = c.getCMC();
+        if (sa.getPayCosts() != null && sa.getPayCosts().hasManaCost() && sa.getPayCosts().getTotalMana() != null) {
+            cmc = Math.min(cmc, sa.getPayCosts().getTotalMana().getCMC());
+        }
+        if (cmc > 2) return false;
+        String api = sa.getApi() != null ? sa.getApi().name() : "";
+        if ("Mana".equals(api)) return true;
+        if (!c.getManaAbilities().isEmpty()) {
+            if (cmc <= 1) return true;
+            // 2-CMC mana rock/dork (Signet, Talisman, etc.)
+            return c.isArtifact() || c.isCreature();
+        }
+        return false;
+    }
+
+    /** V6: Identify high-CMC board-wide pump finishers (e.g. Craterhoof Behemoth, Moonshaker Cavalry, End-Raze Forerunners). */
+    public static boolean isBoardPumpFinisher(Card c) {
+        if (c == null || c.getCMC() < 5) return false;
+        String oracle = c.getOracleText();
+        if (oracle == null) return false;
+        String low = oracle.toLowerCase(Locale.ROOT);
+        return (low.contains("creatures you control get +") || low.contains("each creature you control gets +"))
+            && (low.contains("until end of turn") || low.contains("trample") || low.contains("flying") || low.contains("haste"));
+    }
+
+    /** V6: Identify sacrifice-to-fetch land abilities (e.g. Tranquil Landscape, Evolving Wilds, fetchlands). */
+    public static boolean isFetchLandAbility(SpellAbility sa) {
+        if (sa == null || sa.isLandAbility() || sa.isSpell() || sa.getHostCard() == null) return false;
+        if (!sa.getHostCard().isLand()) return false;
+        for (SpellAbility part = sa; part != null; part = part.getSubAbility()) {
+            String api = part.getApi() != null ? part.getApi().name() : "";
+            if ("ChangeZone".equals(api)
+                && part.getParamOrDefault("Origin", "").contains("Library")
+                && part.getParamOrDefault("ChangeType", "").contains("Land")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** V6: Identify tactical modal/charm activated abilities (e.g. Koma's tap-down/indestructible ability). */
+    public static boolean isTacticalModalAbility(SpellAbility sa) {
+        if (sa == null || sa.isLandAbility() || sa.isSpell()) return false;
+        String api = sa.getApi() != null ? sa.getApi().name() : "";
+        if ("Charm".equals(api)) return true;
+        String desc = (sa.getDescription() != null ? sa.getDescription() : "").toLowerCase(Locale.ROOT);
+        if (desc.contains("choose one") || desc.contains("tap target") || desc.contains("indestructible")) {
+            return true;
+        }
+        return false;
     }
 
     public static boolean hasEvasion(Card c) {
@@ -718,6 +965,20 @@ public final class EdhFeatures {
     public static boolean isThreatLeader(Player self, Player candidate, Observation obs) {
         if (candidate == null || candidate == self || obs == null || candidate.hasLost() || !candidate.isInGame()) {
             return false;
+        }
+        // V6: Prefer live player-visible NN 4-seat win probabilities when populated and decisive
+        if (obs.nnSeatWinProbs != null && obs.nnSeatWinProbs.length >= 4) {
+            int candRel = relSeat(self, candidate);
+            if (candRel >= 1 && candRel <= 3) {
+                double bestOpp = -1.0;
+                for (int r = 1; r <= 3; r++) {
+                    if (obs.seatAlive != null && r < obs.seatAlive.length && obs.seatAlive[r] <= 0.5) continue;
+                    if (obs.nnSeatWinProbs[r] > bestOpp) bestOpp = obs.nnSeatWinProbs[r];
+                }
+                if (bestOpp >= 0.28) {
+                    return obs.nnSeatWinProbs[candRel] >= bestOpp - 0.025;
+                }
+            }
         }
         int pow = 0;
         for (Card c : candidate.getCreaturesInPlay()) {
@@ -750,9 +1011,13 @@ public final class EdhFeatures {
         boolean targetIsGyOrExile = false;
         boolean stackHighThreat = false;
         boolean stackHitsSelfOrWipe = false;
+        boolean debuffAura = isDebuffAura(c, sa);
+        boolean negPump = "Pump".equals(api)
+            && (sa.getParamOrDefault("NumDef", "").startsWith("-") || sa.getParamOrDefault("NumAtt", "").startsWith("-"));
         if (target != null) {
-            boolean harm = oneOf(api, "DealDamage", "Destroy", "Exile", "ChangeZone", "PumpAll", "Sacrifice", "Fight", "Counter");
-            boolean help = oneOf(api, "Equip", "Pump", "PutCounter", "GainLife", "Draw", "Attach");
+            boolean harm = oneOf(api, "DealDamage", "Destroy", "Exile", "ChangeZone", "PumpAll", "Sacrifice", "Fight", "Counter", "Tap", "GainControl", "LoseLife")
+                || debuffAura || negPump;
+            boolean help = (!debuffAura && !negPump) && oneOf(api, "Equip", "Pump", "PutCounter", "GainLife", "Draw", "Attach");
             if (target instanceof Player tp) {
                 targetOwner = tp;
             } else if (target instanceof Card tc) {
@@ -803,6 +1068,14 @@ public final class EdhFeatures {
                 int tStart = startingLife(targetOwner);
                 f[15] = side * (1.0 - Math.min(tStart, Math.max(0, targetOwner.getLife())) / (double) tStart);
             }
+        } else if (isTacticalModalAbility(sa)) {
+            // V6: Modal/charm activated abilities (e.g. Koma tap-down / indestructible) carry real interaction value
+            if (obs != null && obs.maxOppPower > 0) {
+                f[11] = 0.65;
+                f[13] = Math.min(10, obs.maxOppPower) / 10.0;
+            } else {
+                f[12] = 0.5;
+            }
         }
 
         // Indices 25..31: enriched land & spell features
@@ -810,7 +1083,9 @@ public final class EdhFeatures {
             fillLandFeatures(p, c, f);
         }
         f[29] = (sa.isSpell() && c.isInstantOrSorcery()) ? 1.0 : 0.0;
-        boolean ramp = oneOf(api, "Mana") || (sa.isSpell() && !c.isLand() && !c.getManaAbilities().isEmpty())
+        boolean fetchLand = isFetchLandAbility(sa);
+        boolean ramp = oneOf(api, "Mana") || fetchLand
+            || (sa.isSpell() && !c.isLand() && !c.getManaAbilities().isEmpty())
             || (oneOf(api, "ChangeZone") && sa.getParamOrDefault("ChangeType", "").contains("Land"));
         f[30] = ramp ? 1.0 : 0.0;
         f[31] = 0.0; // priority surface
@@ -821,7 +1096,9 @@ public final class EdhFeatures {
         if (sacCard != null) {
             Combat combat = p.getGame().getPhaseHandler().getCombat();
             boolean blockingNow = combat != null && combat.isBlocking(sacCard);
-            f[34] = (sacCard.isToken() || blockingNow) ? 1.0 : 0.0;
+            f[34] = (sacCard.isToken() || blockingNow || fetchLand) ? 1.0 : 0.0;
+        } else if (fetchLand) {
+            f[34] = 1.0;
         } else {
             f[34] = 0.0;
         }
@@ -928,6 +1205,17 @@ public final class EdhFeatures {
                 totalPips += cnt;
             }
         }
+        // V6: Also include uncast Commander(s) in Command Zone so land drops prioritize fixing Commander colors
+        for (Card cmd : p.getCardsIn(ZoneType.Command)) {
+            if (!cmd.isCommander()) continue;
+            ManaCost mc = cmd.getManaCost();
+            if (mc == null) continue;
+            for (int cIdx = 0; cIdx < 5; cIdx++) {
+                int cnt = mc.getShardCount(WUBRG_SHARDS[cIdx]);
+                handPips[cIdx] += cnt;
+                totalPips += cnt;
+            }
+        }
 
         boolean fixesMissing = false;
         int matchedPips = 0;
@@ -944,7 +1232,7 @@ public final class EdhFeatures {
         f[28] = totalPips > 0 ? Math.min(1.0, (double) matchedPips / totalPips) : 0.0;
     }
 
-    private static int commanderColorMask(Player p) {
+    public static int commanderColorMask(Player p) {
         int mask = 0;
         for (Card cmd : p.getCommanders()) {
             var ci = cmd.getRules() != null ? cmd.getRules().getColorIdentity() : cmd.getColor();
@@ -959,7 +1247,7 @@ public final class EdhFeatures {
         return mask == 0 ? 0b11111 : mask;
     }
 
-    private static int cardProducedColorMask(Card card, int cmdColorMask) {
+    public static int cardProducedColorMask(Card card, int cmdColorMask) {
         int mask = 0;
         for (SpellAbility ma : card.getManaAbilities()) {
             AbilityManaPart mp = ma.getManaPart();
@@ -975,6 +1263,27 @@ public final class EdhFeatures {
                 if (up.contains(WUBRG_CHARS[i])) mask |= (1 << i);
             }
         }
+        if (card.isLand()) {
+            // V6: Recognize fetchlands (e.g. Tranquil Landscape, Evolving Wilds, true fetches) as color-fixing sources
+            for (SpellAbility sa : card.getSpellAbilities()) {
+                if (!isFetchLandAbility(sa)) continue;
+                for (SpellAbility part = sa; part != null; part = part.getSubAbility()) {
+                    String api = part.getApi() != null ? part.getApi().name() : "";
+                    if (!"ChangeZone".equals(api)) continue;
+                    String ct = part.getParamOrDefault("ChangeType", "").toLowerCase(Locale.ROOT);
+                    int fetchMask = 0;
+                    if (ct.contains("plains"))   fetchMask |= 1 << 0;
+                    if (ct.contains("island"))   fetchMask |= 1 << 1;
+                    if (ct.contains("swamp"))    fetchMask |= 1 << 2;
+                    if (ct.contains("mountain")) fetchMask |= 1 << 3;
+                    if (ct.contains("forest"))   fetchMask |= 1 << 4;
+                    if (fetchMask == 0 && ct.contains("basic")) {
+                        fetchMask = cmdColorMask;
+                    }
+                    mask |= (fetchMask & cmdColorMask);
+                }
+            }
+        }
         if (mask == 0 && card.getOracleText() != null) {
             String low = card.getOracleText().toLowerCase();
             if (low.contains("commander's color identity") || low.contains("mana of any color")) {
@@ -982,6 +1291,33 @@ public final class EdhFeatures {
             }
         }
         return mask;
+    }
+
+    /**
+     * 100% public: count untapped battlefield mana sources per WUBRG color + total available open mana.
+     * Returns int[6] = {openW, openU, openB, openR, openG, totalOpenMana}. Never reads hidden zones.
+     */
+    public static int[] publicOpenManaByColor(Player p) {
+        int[] out = new int[6];
+        if (p == null || p.hasLost() || !p.isInGame()) return out;
+        int cmdMask = commanderColorMask(p);
+        int sources = 0;
+        for (Card c : p.getCardsIn(ZoneType.Battlefield)) {
+            if (c == null || c.isTapped()) continue;
+            if (c.isCreature() && c.isSick()) continue;
+            if (c.getManaAbilities().isEmpty()) continue;
+            int cm = cardProducedColorMask(c, cmdMask);
+            sources++;
+            for (int i = 0; i < 5; i++) {
+                if ((cm & (1 << i)) != 0) out[i]++;
+            }
+        }
+        int poolAmt = 0;
+        if (p.getManaPool() != null) {
+            poolAmt = p.getManaPool().totalMana();
+        }
+        out[5] = Math.max(sources, trueAvailableMana(p)) + poolAmt;
+        return out;
     }
 
     /** True if any part of a stack spell/ability is a mass removal / board wipe effect. */
@@ -1040,6 +1376,62 @@ public final class EdhFeatures {
             for (SpellAbility part = sa; part != null; part = part.getSubAbility()) {
                 String pApi = part.getApi() != null ? part.getApi().name() : "";
                 if ("Counter".equals(pApi)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** True if `c` is a non-land card with a mass removal / board wipe ability or oracle text. */
+    public static boolean isCardBoardWipe(Card c) {
+        if (c == null || c.isLand()) return false;
+        for (SpellAbility sa : c.getSpellAbilities()) {
+            int steps = 0;
+            for (SpellAbility part = sa; part != null && steps < 12; part = part.getSubAbility(), steps++) {
+                String pApi = part.getApi() != null ? part.getApi().name() : "";
+                if (oneOf(pApi, "DestroyAll", "DamageAll", "SacrificeAll", "ChangeZoneAll")) {
+                    return true;
+                }
+                if ("PumpAll".equals(pApi)) {
+                    String numDef = part.getParamOrDefault("NumDef", "");
+                    if (numDef.startsWith("-")) return true;
+                }
+            }
+        }
+        String oracle = c.getOracleText();
+        if (oracle != null) {
+            String low = oracle.toLowerCase(Locale.ROOT);
+            if (low.contains("destroy all creatures")
+                || low.contains("exile all creatures")
+                || low.contains("all creatures get -")
+                || low.contains("return all creatures to their owners' hands")
+                || (low.contains("deals ") && low.contains("damage to each creature"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** True if `c` is an instant-speed (Instant or Flash) card with removal/interaction ability. */
+    public static boolean isCardInstantRemoval(Card c) {
+        if (c == null || c.isLand()) return false;
+        if (!c.isInstant() && !c.hasKeyword(Keyword.FLASH)) return false;
+        for (SpellAbility sa : c.getSpellAbilities()) {
+            if (isDebuffAura(c, sa)) return true;
+            int steps = 0;
+            for (SpellAbility part = sa; part != null && steps < 12; part = part.getSubAbility(), steps++) {
+                String pApi = part.getApi() != null ? part.getApi().name() : "";
+                if (oneOf(pApi, "Destroy", "Exile", "DealDamage", "Fight", "Tap", "GainControl", "Sacrifice")) {
+                    return true;
+                }
+                if ("ChangeZone".equals(pApi)) {
+                    String orig = part.getParamOrDefault("Origin", "").trim();
+                    if (orig.isEmpty() || orig.contains("Battlefield") || orig.toLowerCase(Locale.ROOT).contains("battlefield")) {
+                        return true;
+                    }
+                }
+                if (isDebuffAura(c, part)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -1242,16 +1634,31 @@ public final class EdhFeatures {
 
     public static Observation encodeObservationForNet(AlphaZeroNet net, Player p, double surfaceCode, V5ArContext arCtx) {
         if (net != null && net.isV5()) {
-            return encodeObservationV5(p, surfaceCode, arCtx);
+            int oppDim = net.oppDim() >= V8_OPP_DIM ? V8_OPP_DIM : V5_OPP_DIM;
+            return encodeObservationV5(p, surfaceCode, arCtx, oppDim);
         }
         return encodeObservation(p, surfaceCode);
     }
 
     /** Full V5 strictly player-visible observation: 44 global + 3x20 opps + 4 alive + Top-64x80 entities. */
     public static Observation encodeObservationV5(Player p, double surfaceCode, V5ArContext arCtx) {
+        return encodeObservationV5(p, surfaceCode, arCtx, V5_OPP_DIM);
+    }
+
+    /** Full V8 strictly player-visible observation: 44 global + 3x26 opps (+6 public history clues) + 4 alive + Top-64x80 entities. */
+    public static Observation encodeObservationV8(Player p, double surfaceCode, V5ArContext arCtx) {
+        return encodeObservationV5(p, surfaceCode, arCtx, V8_OPP_DIM);
+    }
+
+    /** Full V5/V8 strictly player-visible observation with configurable opponent slot dim (20 or 26). Zero hidden-info reads. */
+    public static Observation encodeObservationV5(Player p, double surfaceCode, V5ArContext arCtx, int oppDim) {
+        int effOppDim = oppDim >= V8_OPP_DIM ? V8_OPP_DIM : V5_OPP_DIM;
         V5ArContext ctx = arCtx != null ? arCtx : V5ArContext.EMPTY;
-        Observation base = encodeObservation(p, surfaceCode, false);
         Game g = p.getGame();
+        if (effOppDim >= V8_OPP_DIM) {
+            observePublicGameState(g);
+        }
+        Observation base = encodeObservation(p, surfaceCode, false);
 
         double[] g5 = new double[V5_GLOBAL_DIM];
         System.arraycopy(base.globalState, 0, g5, 0, Math.min(GLOBAL_DIM, base.globalState.length));
@@ -1301,21 +1708,30 @@ public final class EdhFeatures {
         g5[42] = Math.min(ctx.remainingSlots, 6) / 6.0;
         g5[43] = Math.min(ctx.budgetRemaining, 10.0) / 10.0;
 
-        // 3x20 Opponents (copy V4 0..15 + 4 new public opponent channels)
-        double[][] opps5 = new double[OPP_SLOTS][V5_OPP_DIM];
+        // 3x20 (V5) or 3x26 (V8) Opponents (copy V4 0..15 + V5 16..19 + V8 20..25 pure-public clues)
+        double[][] opps5 = new double[OPP_SLOTS][effOppDim];
         List<Player> reg = g.getRegisteredPlayers();
         int mySeat = reg.indexOf(p);
         int nPlayers = reg.size();
+        int turn = g.getPhaseHandler().getTurn();
         Player[] orderedOpps = new Player[OPP_SLOTS];
+        int[] orderedOppSeats = new int[OPP_SLOTS];
+        Arrays.fill(orderedOppSeats, -1);
         if (mySeat >= 0 && nPlayers >= 2 && nPlayers <= 4) {
             int oppCount = Math.min(OPP_SLOTS, nPlayers - 1);
             for (int slot = 0; slot < oppCount; slot++) {
-                orderedOpps[slot] = reg.get((mySeat + slot + 1) % nPlayers);
+                int absIdx = (mySeat + slot + 1) % nPlayers;
+                orderedOpps[slot] = reg.get(absIdx);
+                orderedOppSeats[slot] = absIdx;
             }
         } else {
             int slot = 0;
             for (Player opp : p.getOpponents()) {
-                if (slot < OPP_SLOTS) orderedOpps[slot++] = opp;
+                if (slot < OPP_SLOTS) {
+                    orderedOpps[slot] = opp;
+                    orderedOppSeats[slot] = reg.indexOf(opp);
+                    slot++;
+                }
             }
         }
         for (int slot = 0; slot < OPP_SLOTS; slot++) {
@@ -1327,6 +1743,34 @@ public final class EdhFeatures {
                 opps5[slot][18] = Math.min(opp.getPoisonCounters(), 10) / 10.0;
                 int oppD = opp.getCompletedDungeons() != null ? opp.getCompletedDungeons().size() : 0;
                 opps5[slot][19] = Math.min(oppD, 4) / 4.0;
+                if (effOppDim >= V8_OPP_DIM) {
+                    int oppAbs = orderedOppSeats[slot];
+                    int cmdMask = commanderColorMask(opp);
+                    int openBlue = 0;
+                    int openBW = 0;
+                    for (Card bc : opp.getCardsIn(ZoneType.Battlefield)) {
+                        if (bc.isTapped()) continue;
+                        if (bc.isCreature() && bc.isSick() && !bc.hasKeyword(Keyword.HASTE)) continue;
+                        if (!bc.isLand() && bc.getManaAbilities().isEmpty()) continue;
+                        int cm = cardProducedColorMask(bc, cmdMask);
+                        if ((cm & (1 << 1)) != 0) openBlue++;
+                        if ((cm & ((1 << 0) | (1 << 2))) != 0) openBW++;
+                    }
+                    int gyTotal = 0;
+                    int gyInstSorc = 0;
+                    for (Card gc : opp.getCardsIn(ZoneType.Graveyard)) {
+                        gyTotal++;
+                        if (gc.isInstantOrSorcery()) gyInstSorc++;
+                    }
+                    opps5[slot][20] = (oppAbs >= 0 && oppAbs < 4) ? Math.min(pubConsecOpenManaPasses[oppAbs], 4) / 4.0 : 0.0;
+                    opps5[slot][21] = Math.min(openBlue, 6) / 6.0;
+                    opps5[slot][22] = Math.min(openBW, 6) / 6.0;
+                    opps5[slot][23] = (oppAbs >= 0 && oppAbs < 4) ? Math.min(pubPrevTurnSpells[oppAbs], 6) / 6.0 : 0.0;
+                    opps5[slot][24] = gyTotal > 0 ? ((double) gyInstSorc / gyTotal) : 0.0;
+                    opps5[slot][25] = (oppAbs >= 0 && oppAbs < 4 && mySeat >= 0 && mySeat < 4
+                        && pubTargetedTurn[oppAbs][mySeat] >= 0
+                        && (turn - pubTargetedTurn[oppAbs][mySeat]) <= 2) ? 1.0 : 0.0;
+                }
             }
         }
 
@@ -1639,6 +2083,133 @@ public final class EdhFeatures {
             delta[i] = Math.max(-2.0, Math.min(2.0, after[i] - before[i]));
         }
         return delta;
+    }
+
+    /** True if `c` is an instant/flash combat trick, protection spell, fog, or flash creature threat. */
+    public static boolean isCardCombatTrickOrFlash(Card c) {
+        if (c == null || c.isLand()) return false;
+        if (!c.isInstant() && !c.hasKeyword(Keyword.FLASH)) return false;
+        if (c.isCreature() && c.hasKeyword(Keyword.FLASH)) return true;
+        for (SpellAbility sa : c.getSpellAbilities()) {
+            int steps = 0;
+            for (SpellAbility part = sa; part != null && steps < 8; part = part.getSubAbility(), steps++) {
+                String pApi = part.getApi() != null ? part.getApi().name() : "";
+                if (oneOf(pApi, "Pump", "PumpAll", "Protection", "PreventDamage", "Regenerate", "Fog", "Phases")) {
+                    // Exclude negative -X/-X removal pumps already covered by slot 2
+                    if ("Pump".equals(pApi) && (part.getParamOrDefault("NumDef", "").startsWith("-")
+                        || part.getParamOrDefault("NumAtt", "").startsWith("-"))) {
+                        continue;
+                    }
+                    return true;
+                }
+            }
+        }
+        String oracle = c.getOracleText();
+        if (oracle != null) {
+            String low = oracle.toLowerCase(Locale.ROOT);
+            if (low.contains("indestructible") || low.contains("hexproof") || low.contains("phase out")
+                || low.contains("prevent all combat damage") || low.contains("gets +")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** True if `c` is a high-leverage finisher, tutor, extra-turn/combat, or combo wincon card. */
+    public static boolean isCardComboOrWincon(Card c) {
+        if (c == null || c.isLand()) return false;
+        if (isBoardPumpFinisher(c)) return true;
+        if (c.getCMC() >= 7) return true;
+        for (SpellAbility sa : c.getSpellAbilities()) {
+            int steps = 0;
+            for (SpellAbility part = sa; part != null && steps < 8; part = part.getSubAbility(), steps++) {
+                String pApi = part.getApi() != null ? part.getApi().name() : "";
+                if (oneOf(pApi, "AddTurn", "AddPhase", "WinsGame", "CopyPermanent", "TakeExtraTurn")) {
+                    return true;
+                }
+                if ("ChangeZone".equals(pApi) && "Library".equalsIgnoreCase(part.getParamOrDefault("Origin", ""))
+                    && !part.getParamOrDefault("ChangeType", "").toLowerCase(Locale.ROOT).contains("land")) {
+                    return true;
+                }
+            }
+        }
+        String oracle = c.getOracleText();
+        if (oracle != null) {
+            String low = oracle.toLowerCase(Locale.ROOT);
+            if (low.contains("you win the game") || low.contains("extra turn")
+                || low.contains("additional combat phase") || low.contains("each opponent loses")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * V7/V8 TRAINING-ONLY privileged opponent hand belief target:
+     * - beliefDim == 3 (V7): `[3 opps x 3]: [has_counter, has_wipe, has_instant_removal]`
+     * - beliefDim == 6 (V8): `[3 opps x 6]: [0..2 identical to V7, 3: combat_trick_or_flash, 4: combo_or_wincon, 5: is_flood_or_screw]`
+     * MUST ONLY be called from offline trajectory logging in AlphaZeroDriver.recordTrajectoryWithAr;
+     * NEVER called from encodeObservation*, fillPriorityFeatures, AlphaZeroMcts, or inference!
+     */
+    public static double[] encodeOppBeliefTargets(Player p) {
+        return encodeOppBeliefTargets(p, V7_BELIEF_DIM);
+    }
+
+    public static double[] encodeOppBeliefTargets(Player p, int beliefDim) {
+        int bDim = beliefDim >= V8_BELIEF_DIM ? V8_BELIEF_DIM : V7_BELIEF_DIM;
+        double[] out = new double[OPP_SLOTS * bDim];
+        if (p == null || p.getGame() == null) return out;
+        List<Player> regs = p.getGame().getRegisteredPlayers();
+        int nPlayers = regs != null ? regs.size() : 0;
+        if (nPlayers < 2 || nPlayers > 4) return out;
+        int selfIdx = regs.indexOf(p);
+        if (selfIdx < 0) return out;
+        int oppCount = Math.min(OPP_SLOTS, nPlayers - 1);
+        for (int rel = 1; rel <= oppCount; rel++) {
+            Player opp = regs.get((selfIdx + rel) % nPlayers);
+            if (opp == null || opp.hasLost() || !opp.isInGame()) continue;
+            int base = (rel - 1) * bDim;
+            int handSz = 0;
+            int landsInHand = 0;
+            int minNonlandCmc = 99;
+            for (Card c : opp.getCardsIn(ZoneType.Hand)) {
+                handSz++;
+                if (c.isLand()) {
+                    landsInHand++;
+                    continue;
+                }
+                int cmc = Math.max(0, c.getCMC());
+                if (cmc < minNonlandCmc) minNonlandCmc = cmc;
+
+                if (out[base] == 0.0 && isInstantCounterspell(c)) {
+                    out[base] = 1.0;
+                }
+                if (out[base + 1] == 0.0 && isCardBoardWipe(c)) {
+                    out[base + 1] = 1.0;
+                }
+                if (out[base + 2] == 0.0 && isCardInstantRemoval(c)) {
+                    out[base + 2] = 1.0;
+                }
+                if (bDim >= V8_BELIEF_DIM) {
+                    if (out[base + 3] == 0.0 && isCardCombatTrickOrFlash(c)) {
+                        out[base + 3] = 1.0;
+                    }
+                    if (out[base + 4] == 0.0 && isCardComboOrWincon(c)) {
+                        out[base + 4] = 1.0;
+                    }
+                }
+            }
+            if (bDim >= V8_BELIEF_DIM && handSz >= 2) {
+                int landsInPlay = opp.getLandsInPlay().size();
+                boolean flood = (landsInHand == handSz)
+                    || (landsInHand * 4 >= handSz * 3 && landsInPlay >= 5);
+                boolean screw = (landsInHand == 0 && landsInPlay <= 3 && minNonlandCmc > landsInPlay + 1);
+                if (flood || screw) {
+                    out[base + 5] = 1.0;
+                }
+            }
+        }
+        return out;
     }
 
     private static boolean oneOf(String s, String... values) {

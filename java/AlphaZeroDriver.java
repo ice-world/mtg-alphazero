@@ -65,6 +65,8 @@ public final class AlphaZeroDriver {
         System.getProperty("az.teacher.combatRate", "0.80"));
     private static final boolean TEACHER_V5 = Boolean.parseBoolean(
         System.getProperty("az.teacher.v5", "false"));
+    private static final boolean TEACHER_V8 = Boolean.parseBoolean(
+        System.getProperty("az.teacher.v8", "false"));
     private static final boolean LEARNED_MULLIGAN = Boolean.parseBoolean(
         System.getProperty("az.mulligan.learned", "true"));
     private static List<String> jobs;
@@ -185,17 +187,30 @@ public final class AlphaZeroDriver {
         return currentNet();
     }
 
+    public static boolean isV8Seat(int s) {
+        if (s < 0 || s >= 4) return false;
+        if (seatNets[s] != null && seatNets[s].isV8()) return true;
+        return seatTeacher[s] && TEACHER_V8;
+    }
+
+    public static boolean isV8Mode(Player p) {
+        if (p == null || p.getGame() == null) return false;
+        AlphaZeroNet n = netFor(p);
+        if (n != null && n.isV8()) return true;
+        return isTeacherSeat(p) && TEACHER_V8;
+    }
+
     public static boolean isV5Seat(int s) {
         if (s < 0 || s >= 4) return false;
         if (seatNets[s] != null && seatNets[s].isV5()) return true;
-        return seatTeacher[s] && TEACHER_V5;
+        return seatTeacher[s] && (TEACHER_V5 || TEACHER_V8);
     }
 
     public static boolean isV5Mode(Player p) {
         if (p == null || p.getGame() == null) return false;
         AlphaZeroNet n = netFor(p);
         if (n != null && n.isV5()) return true;
-        return isTeacherSeat(p) && TEACHER_V5;
+        return isTeacherSeat(p) && (TEACHER_V5 || TEACHER_V8);
     }
 
     public static EdhFeatures.Observation encodeForSeat(Player p, double surfaceCode) {
@@ -205,9 +220,25 @@ public final class AlphaZeroDriver {
     public static EdhFeatures.Observation encodeForSeat(Player p, double surfaceCode, EdhFeatures.V5ArContext arCtx) {
         if (isV5Mode(p)) {
             EdhFeatures.V5ArContext ctx = buildV5ArContext(p, arCtx);
-            return EdhFeatures.encodeObservationV5(p, surfaceCode, ctx);
+            int oppDim = isV8Mode(p) ? EdhFeatures.V8_OPP_DIM : EdhFeatures.V5_OPP_DIM;
+            return EdhFeatures.encodeObservationV5(p, surfaceCode, ctx, oppDim);
         }
         return EdhFeatures.encodeObservation(p, surfaceCode);
+    }
+
+    /** V6: Populate live 4-seat NN win probabilities on `obs` so threat-leader features use the Value Head instead of static power. */
+    public static void populateThreatProbs(Player p, EdhFeatures.Observation obs) {
+        if (p == null || obs == null || p.getGame() == null || p.getGame().isSimulationCopy()) return;
+        AlphaZeroNet net = netFor(p);
+        if (net == null || !net.isV3()) return;
+        try {
+            double[] probs = net.seatWinProbsFromEncoded(net.encodeObservation(obs));
+            if (probs != null && probs.length == 4) {
+                obs.nnSeatWinProbs = probs;
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort live threat estimation; fallback to static power/life if unavailable
+        }
     }
 
     private static EdhFeatures.V5ArContext buildV5ArContext(Player p, EdhFeatures.V5ArContext base) {
@@ -475,6 +506,7 @@ public final class AlphaZeroDriver {
             pendingSacCardId.clear();
             pendingExtraCostSa.clear();
             knownTopByGame.clear();
+            EdhFeatures.resetPublicHistory();
             AlphaZeroMcts.beginGame(gameId, seed, subject);
             if (replayOut != null) {
                 Map<String, Object> hdr = new LinkedHashMap<>();
@@ -1024,6 +1056,7 @@ public final class AlphaZeroDriver {
             return nativeRes;
         }
         EdhFeatures.Observation obs = encodeForSeat(p, 0.0);
+        populateThreatProbs(p, obs);
         List<Move> menu = buildPriorityMenu(p, obs);
         if (menu.size() == 2) return nativeAction.get();
 
@@ -1036,6 +1069,10 @@ public final class AlphaZeroDriver {
             chosen = AlphaZeroMcts.chooseStackResponse(p, obs, menu, true);
         } else if (AlphaZeroMcts.isEnabled() && usesMcts(p) && AlphaZeroMcts.isEndStepWindowEligible(p, menu)) {
             chosen = AlphaZeroMcts.chooseEndStep(p, obs, menu);
+        } else if (AlphaZeroMcts.isEnabled() && usesMcts(p) && AlphaZeroMcts.isOwnUpkeepWindowEligible(p, menu)) {
+            chosen = AlphaZeroMcts.chooseTacticalWindow(p, obs, menu, true);
+        } else if (AlphaZeroMcts.isEnabled() && usesMcts(p) && AlphaZeroMcts.isOppCombatBeginWindowEligible(p, menu)) {
+            chosen = AlphaZeroMcts.chooseTacticalWindow(p, obs, menu, false);
         } else {
             List<double[]> fs = new ArrayList<>(menu.size());
             List<Double> offsets = new ArrayList<>(menu.size());
@@ -3067,6 +3104,20 @@ public final class AlphaZeroDriver {
         return chosen;
     }
 
+    /** V8: Fast policy-only selection reusing already computed prior probabilities & value (zero duplicate ONNX pass). */
+    public static int pickPolicyOnlyPrecomputed(
+        Player p, EdhFeatures.Observation obs, List<double[]> fs, List<Double> offsets,
+        List<Integer> targetSeats, List<Integer> targetEntities, List<Integer> groupIds,
+        String surface, double[] trueProbs, double[] sampleProbs, double nnV
+    ) {
+        int actorSeat = seatOf(p);
+        int chosen = isGreedySeat(actorSeat) ? argmax(trueProbs) : sampleCategorical(sampleProbs);
+        recordTrajectory(
+            actorSeat, p.getGame().getPhaseHandler().getTurn(), surface, obs, fs, offsets,
+            targetSeats, targetEntities, groupIds, null, trueProbs, nnV, nnV, chosen, false, false);
+        return chosen;
+    }
+
     public static void recordTeacherTrajectory(
         int actorSeat, int turn, String surface, EdhFeatures.Observation obs, List<double[]> actions,
         List<Double> offsets, List<Integer> targetSeats, List<Integer> targetEntities, List<Integer> groupIds, int chosen
@@ -3187,6 +3238,10 @@ public final class AlphaZeroDriver {
         }
         if (arSteps != null && !arSteps.isEmpty()) {
             row.put("ar_steps", arSteps);
+        }
+        if (v5 && lastPlayerRef[actorSeat] != null) {
+            int bDim = isV8Seat(actorSeat) ? EdhFeatures.V8_BELIEF_DIM : EdhFeatures.V7_BELIEF_DIM;
+            row.put("opp_belief", EdhFeatures.encodeOppBeliefTargets(lastPlayerRef[actorSeat], bDim));
         }
 
         if (v5 && curSnap != null) {

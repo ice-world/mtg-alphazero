@@ -272,3 +272,39 @@ assert V5_ENTITY_DIM == 80
 assert V5_ACTION_DIM == 56
 assert V5_AUX_DELTA_DIM == 8
 
+# ---- V8 Schema: +6 Pure-Public Opponent Behavioral History Features (20 -> 26) & 6-Dim Exported Tactical Belief ----
+# Strictly player-visible public clues ONLY (zero opponent hidden-hand or unknown library order leakage).
+
+V8_OPP_PUBLIC_HISTORY_FEATURES: tuple[str, ...] = (
+    "opp_consecutive_open_mana_passes",
+    "opp_open_blue_mana_norm",
+    "opp_open_bw_mana_norm",
+    "opp_last_turn_spells_cast_norm",
+    "opp_gy_instant_sorcery_ratio",
+    "opp_targeted_me_recently",
+)
+
+V8_OPP_FEATURES: tuple[str, ...] = V5_OPP_FEATURES + V8_OPP_PUBLIC_HISTORY_FEATURES
+
+# Preserve V7 belief slot indices 0..2 identically so V7 -> V8 warm-start keeps 84%+ calibrated weights intact!
+V7_BELIEF_FEATURES: tuple[str, ...] = (
+    "has_counter_or_protect",
+    "has_board_wipe",
+    "has_instant_removal",
+)
+
+V8_BELIEF_FEATURES: tuple[str, ...] = V7_BELIEF_FEATURES + (
+    "has_combat_trick_or_flash",
+    "has_combo_or_wincon",
+    "is_flood_or_screw",
+)
+
+V8_OPP_DIM = len(V8_OPP_FEATURES)
+V7_BELIEF_DIM = len(V7_BELIEF_FEATURES)
+V8_BELIEF_DIM = len(V8_BELIEF_FEATURES)
+
+assert V8_OPP_DIM == 26
+assert V7_BELIEF_DIM == 3
+assert V8_BELIEF_DIM == 6
+
+

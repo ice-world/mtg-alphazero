@@ -628,6 +628,7 @@ public final class EdhCombat {
             return true;
         }
         EdhFeatures.Observation obs = AlphaZeroDriver.encodeForSeat(p, attacking ? 0.5 : 1.0);
+        AlphaZeroDriver.populateThreatProbs(p, obs);
         List<Plan> menu = plans(p, combat, obs, attacking);
         if (menu.isEmpty()) return false;
         List<double[]> features = new ArrayList<>(menu.size());

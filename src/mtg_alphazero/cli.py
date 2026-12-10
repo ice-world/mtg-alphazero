@@ -17,7 +17,7 @@ from typing import Any
 from .forge_env import REPO_ROOT, build_overlay, setup_forge
 from .formats import FormatSpec, list_supported_formats, resolve_format_spec
 from .replay_viewer import load_replay_data, render_replay_html, run_replay_games
-from .selfplay import detect_hardware, run_selfplay_iteration, run_teacher_corpus
+from .selfplay import detect_hardware, run_selfplay_iteration, run_teacher_corpus, update_pfsp_stats
 from .telemetry import GitHubIssueReporter
 from .web_studio import serve_studio
 from .weights_loader import pack_v5_onnx_zip
@@ -60,9 +60,26 @@ def _resolve_format_and_decks(cfg: dict[str, Any], args: argparse.Namespace) -> 
     return fmt_spec, deck_dir
 
 
+def _is_v8_cfg(cfg: dict[str, Any]) -> bool:
+    mcfg = cfg.get("model", {})
+    arch = str(mcfg.get("arch", "")).lower()
+    if arch in ("v8", "v8_transformer", "alphazero_v8_transformer", "alphazero_v8_onnx"):
+        return True
+    return int(mcfg.get("opp_dim", 20)) >= 26 or int(mcfg.get("belief_dim", 3)) >= 6
+
+
 def _is_v5_cfg(cfg: dict[str, Any]) -> bool:
     arch = str(cfg.get("model", {}).get("arch", "")).lower()
-    return arch in ("v5", "v5_transformer", "alphazero_v5_transformer", "alphazero_v5_onnx")
+    return arch in (
+        "v5",
+        "v5_transformer",
+        "alphazero_v5_transformer",
+        "alphazero_v5_onnx",
+        "v8",
+        "v8_transformer",
+        "alphazero_v8_transformer",
+        "alphazero_v8_onnx",
+    ) or _is_v8_cfg(cfg)
 
 
 def _eval_mcts_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -261,7 +278,8 @@ def _nn_value_weight_for_iter(
         return 0.0
     gap_scale = min(1.0, (val_v_gap - min_gap) / max(1e-6, full_gap - min_gap))
 
-    # V4/V5 dual brake: throttle nn_value_weight if val_value_loss approaches random ln(4)=1.386 or regresses vs best
+    # V4/V5/V8 dual brake: throttle nn_value_weight if val_value_loss approaches random ln(4)=1.386
+    # or regresses materially above good_loss vs recent same-regime history.
     loss_scale = 1.0
     val_loss = float(prev_tf.get("val_value_loss", 0.0) or 0.0)
     if val_loss > 0.0:
@@ -272,25 +290,60 @@ def _nn_value_weight_for_iter(
         if val_loss >= max_loss:
             return 0.0
         abs_scale = min(1.0, max(0.0, (max_loss - val_loss) / max(1e-6, max_loss - good_loss)))
-        min_games_best = int(mcts_cfg.get("val_gate_min_games_for_best", 30))
-        prev_losses = [
-            float((h.get("train_final") or {}).get("val_value_loss", 0.0) or 0.0)
-            for h in history
-            if int((h.get("train_final") or {}).get("val_games", 0) or 0) >= min_games_best
-            and float((h.get("train_final") or {}).get("val_value_loss", 0.0) or 0.0) > 0.0
-        ]
-        if has_pretrain_val:
-            pt_val = state.get("pretrain_val") or {}
-            pt_vl = float(pt_val.get("val_value_loss", 0.0) or 0.0)
-            pt_vg = int(pt_val.get("val_games", min_games_best) or min_games_best)
-            if pt_vl > 0.0 and pt_vg >= min_games_best:
-                prev_losses.append(pt_vl)
-        best_loss = min(prev_losses) if prev_losses else val_loss
-        reg_excess = val_loss - (best_loss + reg_tol)
-        reg_scale = 1.0 if reg_excess <= 0.0 else max(0.0, 1.0 - reg_excess / max(1e-6, reg_span))
+        # Never penalize a genuinely healthy value head (val_loss <= good_loss) for cross-stage
+        # curriculum difficulty shifts (e.g. Stage 1 20-deck loss ~0.89 vs Stage 3 42-deck loss ~1.05).
+        if val_loss <= good_loss:
+            reg_scale = 1.0
+        else:
+            min_games_best = int(mcts_cfg.get("val_gate_min_games_for_best", 30))
+            best_window = max(1, int(mcts_cfg.get("val_gate_best_window", 6)))
+            recent_history = history[-best_window:] if history else []
+            prev_losses = [
+                float((h.get("train_final") or {}).get("val_value_loss", 0.0) or 0.0)
+                for h in recent_history
+                if int((h.get("train_final") or {}).get("val_games", 0) or 0) >= min_games_best
+                and float((h.get("train_final") or {}).get("val_value_loss", 0.0) or 0.0) > 0.0
+            ]
+            if has_pretrain_val and len(history) < 2:
+                pt_val = state.get("pretrain_val") or {}
+                pt_vl = float(pt_val.get("val_value_loss", 0.0) or 0.0)
+                pt_vg = int(pt_val.get("val_games", min_games_best) or min_games_best)
+                if pt_vl > 0.0 and pt_vg >= min_games_best:
+                    prev_losses.append(pt_vl)
+            best_loss = min(prev_losses) if prev_losses else val_loss
+            reg_excess = val_loss - (best_loss + reg_tol)
+            reg_scale = 1.0 if reg_excess <= 0.0 else max(0.0, 1.0 - reg_excess / max(1e-6, reg_span))
         loss_scale = abs_scale * reg_scale
 
-    return round(w_sched * gap_scale * loss_scale, 4)
+    val_cap = float(mcts_cfg.get("nn_value_weight_cap", 1.0))
+    return round(min(val_cap, w_sched * gap_scale * loss_scale), 4)
+
+
+def _active_train_decks(
+    cfg: dict[str, Any],
+    iteration: int,
+) -> tuple[list[str], dict[str, list[str]] | None]:
+    """V8 Pillar 2.3: Two-stage deck curriculum focusing (strict subset of train decks -> 0 dev/transfer overlap)."""
+    decks_cfg = cfg.get("decks", {})
+    all_train = list(decks_cfg.get("train", []))
+    all_brackets = decks_cfg.get("train_brackets")
+    sp_cfg = cfg.get("selfplay", {})
+    curr_end = int(sp_cfg.get("curriculum_end_iter", 0))
+    curr_decks = list(decks_cfg.get("train_curriculum") or [])
+    if curr_end > 0 and int(iteration) <= curr_end and len(curr_decks) >= 4:
+        train_set = set(all_train)
+        valid_curr = [d for d in curr_decks if d in train_set]
+        if len(valid_curr) >= 4:
+            if isinstance(all_brackets, dict):
+                curr_set = set(valid_curr)
+                filt_b = {
+                    k: [d for d in v if d in curr_set]
+                    for k, v in all_brackets.items()
+                }
+                filt_b = {k: v for k, v in filt_b.items() if len(v) >= 4}
+                return valid_curr, (filt_b if filt_b else None)
+            return valid_curr, None
+    return all_train, all_brackets
 
 
 def _next_delegate_penalty(mcts_cfg: dict[str, Any], state: dict[str, Any]) -> float:
@@ -316,6 +369,37 @@ def _next_delegate_penalty(mcts_cfg: dict[str, Any], state: dict[str, Any]) -> f
     return round(min(max_pen, max(0.0, prev_pen)), 4)
 
 
+def _next_gumbel_c_scale(
+    mcts_cfg: dict[str, Any],
+    state: dict[str, Any],
+    iteration: int | None = None,
+) -> float:
+    """Closed-loop mcts_kl controller: adjusts gumbel_c_scale within [min, max] to prevent bootstrap pull stagnation."""
+    base = float(mcts_cfg.get("gumbel_c_scale", 0.22))
+    step = float(mcts_cfg.get("gumbel_c_scale_step", 0.0))
+    if step <= 0.0:
+        return round(base, 4)
+    lo_c = float(mcts_cfg.get("gumbel_c_scale_min", 0.14))
+    hi_c = float(mcts_cfg.get("gumbel_c_scale_max", 0.45))
+    if iteration is not None and state.get("gumbel_c_scale_iter") == int(iteration) and "gumbel_c_scale" in state:
+        return round(max(lo_c, min(hi_c, float(state["gumbel_c_scale"]))), 4)
+    kl_lo = float(mcts_cfg.get("mcts_kl_target_low", 0.12))
+    kl_hi = float(mcts_cfg.get("mcts_kl_target_high", 0.35))
+    history = state.get("history") or []
+    prev_c = float(state.get("gumbel_c_scale", base))
+    if not history:
+        return round(max(lo_c, min(hi_c, base)), 4)
+    tf = history[-1].get("train_final") or {}
+    kl = float(tf.get("mcts_kl", 0.0) or 0.0)
+    if kl <= 0.0:
+        return round(max(lo_c, min(hi_c, prev_c)), 4)
+    if kl < kl_lo:
+        return round(min(hi_c, prev_c + step), 4)
+    if kl > kl_hi:
+        return round(max(lo_c, prev_c - step), 4)
+    return round(max(lo_c, min(hi_c, prev_c)), 4)
+
+
 def _init_or_load_checkpoints(
     run_dir: Path,
     cfg: dict[str, Any],
@@ -329,7 +413,7 @@ def _init_or_load_checkpoints(
     latest_json = ckpt_dir / "latest.json"
 
     if not (champ_pt.is_file() and champ_json.is_file()):
-        from .model import build_model, load_any_checkpoint
+        from .model import AlphaZeroV5TransformerNet, build_model, load_any_checkpoint
 
         mcfg = cfg.get("model", {})
         ckpt_override = init_checkpoint or mcfg.get("init_from_checkpoint")
@@ -339,8 +423,26 @@ def _init_or_load_checkpoints(
                 src_ckpt = REPO_ROOT / src_ckpt
             if not src_ckpt.is_file():
                 raise FileNotFoundError(f"Pretrained init checkpoint not found: {src_ckpt}")
-            model, meta = load_any_checkpoint(src_ckpt, device="cpu")
-            print(f"[init] Loaded Stage 0 pretrained {type(model).__name__} from {src_ckpt}", flush=True)
+            loaded_model, meta = load_any_checkpoint(src_ckpt, device="cpu")
+            target_arch = str(mcfg.get("arch", "")).lower()
+            target_opp_dim = int(mcfg.get("opp_dim", 26 if target_arch in ("v8", "v8_transformer") else 20))
+            target_belief_dim = int(mcfg.get("belief_dim", 6 if target_arch in ("v8", "v8_transformer") else 3))
+            if (
+                isinstance(loaded_model, AlphaZeroV5TransformerNet)
+                and (loaded_model.opp_dim < target_opp_dim or loaded_model.belief_dim < target_belief_dim)
+            ):
+                model = build_model(mcfg)
+                assert isinstance(model, AlphaZeroV5TransformerNet)
+                model.warm_start_from_v7_checkpoint(src_ckpt)
+                print(
+                    f"[init] Warm-started V8 {type(model).__name__} "
+                    f"(opp_dim {loaded_model.opp_dim}->{model.opp_dim}, belief_dim {loaded_model.belief_dim}->{model.belief_dim}) "
+                    f"from {src_ckpt}",
+                    flush=True,
+                )
+            else:
+                model = loaded_model
+                print(f"[init] Loaded Stage 0 pretrained {type(model).__name__} from {src_ckpt}", flush=True)
             model.save_bundle(champ_pt, champ_json, metadata={"iteration": 0, "origin": str(src_ckpt), "pretrain_meta": meta})
         else:
             model = build_model(mcfg)
@@ -564,9 +666,13 @@ def _run_single_iteration(
         nn_w = _nn_value_weight_for_iter(mcts_cfg, it, state)
         del_pen = _next_delegate_penalty(mcts_cfg, state)
         state["delegate_penalty"] = del_pen
+        eff_c_scale = _next_gumbel_c_scale(mcts_cfg, state, iteration=it)
+        state["gumbel_c_scale"] = eff_c_scale
+        state["gumbel_c_scale_iter"] = it
+        eff_mcts_cfg = {**mcts_cfg, "gumbel_c_scale": eff_c_scale}
         iter_dir = run_dir / f"iter_{it:03d}"
         sp_dir = iter_dir / "selfplay"
-        train_brackets = cfg.get("decks", {}).get("train_brackets")
+        active_decks, train_brackets = _active_train_decks(cfg, it)
         eval_mcts = _eval_mcts_cfg(cfg)
 
         ckpt_dir = run_dir / "checkpoints"
@@ -594,10 +700,10 @@ def _run_single_iteration(
             sp_summary = run_selfplay_iteration(
                 out_dir=sp_dir,
                 model_json=latest_json,
-                decks=train_decks,
+                decks=active_decks,
                 num_games=int(args.games_per_iter or sp_cfg.get("games_per_iter", 36)),
                 seed=base_seed + it * 10007,
-                mcts_cfg=mcts_cfg,
+                mcts_cfg=eff_mcts_cfg,
                 nn_value_weight=nn_w,
                 forge_dir=forge_dir,
                 deck_dir=deck_dir,
@@ -614,6 +720,22 @@ def _run_single_iteration(
                 brackets=train_brackets,
                 game_format=fmt_spec.forge_game_type,
                 num_players=fmt_spec.num_players,
+                fast_record_all_seats=bool(sp_cfg.get("fast_record_all_seats", False)),
+                pfsp_ckpt_stats=state.get("pfsp_ckpt_stats"),
+                pfsp_deck_stats=state.get("pfsp_deck_stats"),
+            )
+
+        games_summary_file = sp_dir / "games_summary.jsonl"
+        if games_summary_file.is_file():
+            sp_outcomes = [
+                json.loads(ln)
+                for ln in games_summary_file.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            update_pfsp_stats(
+                sp_outcomes,
+                state.setdefault("pfsp_ckpt_stats", {}),
+                state.setdefault("pfsp_deck_stats", {}),
             )
 
         # 2. Load split sliding-window replay buffer (+ optional Stage 0 value-only anchor mix) and train
@@ -635,6 +757,7 @@ def _run_single_iteration(
             anchor_max_games=int(tr_cfg.get("anchor_max_games", 180)) if anchor_value_dirs else 0,
             anchor_weight=float(tr_cfg.get("anchor_weight", 0.40)),
             anchor_seed=base_seed + it * 7919,
+            td_n_steps=int(tr_cfg.get("td_n_steps", 4)),
         )
         model, _ = load_any_checkpoint(latest_pt, device="cpu")
         train_report = train_alphazero_step(
@@ -656,30 +779,34 @@ def _run_single_iteration(
         arena_summary = None
         forge_arena_summary = None
         eval_every = int(ar_cfg.get("eval_every_iters", 4))
+        eval_vs_champ = bool(ar_cfg.get("eval_vs_champion", True))
         is_eval_iter = eval_every > 0 and (it % eval_every == 0 or it == total_iters)
 
         if is_eval_iter:
-            arena_summary = evaluate_paired_arena(
-                out_dir=iter_dir / "arena_vs_champion",
-                candidate_json=cand_json,
-                baseline_spec=champ_json,
-                eval_decks=eval_decks,
-                opponent_pool=train_decks,
-                pairs_per_deck=int(ar_cfg.get("pairs_per_deck", 8)),
-                seed=base_seed + it * 50021,
-                mcts_cfg=eval_mcts,
-                nn_value_weight=nn_w,
-                baseline_is_forge=False,
-                forge_dir=forge_dir,
-                deck_dir=deck_dir,
-                workers=args.workers or sp_cfg.get("workers", "auto"),
-                heap_mb=args.heap_mb or sp_cfg.get("heap_mb", "auto"),
-                game_timeout_sec=int(sp_cfg.get("game_timeout_sec", 300)),
-                game_format=fmt_spec.forge_game_type,
-                num_players=fmt_spec.num_players,
-            )
-            min_delta = float(ar_cfg.get("promote_min_delta", 0.0))
-            promoted = arena_summary["complete_pairs"] > 0 and arena_summary["win_rate_diff"] >= min_delta
+            if eval_vs_champ:
+                arena_summary = evaluate_paired_arena(
+                    out_dir=iter_dir / "arena_vs_champion",
+                    candidate_json=cand_json,
+                    baseline_spec=champ_json,
+                    eval_decks=eval_decks,
+                    opponent_pool=train_decks,
+                    pairs_per_deck=int(ar_cfg.get("pairs_per_deck", 8)),
+                    seed=base_seed + it * 50021,
+                    mcts_cfg=eval_mcts,
+                    nn_value_weight=nn_w,
+                    baseline_is_forge=False,
+                    forge_dir=forge_dir,
+                    deck_dir=deck_dir,
+                    workers=args.workers or sp_cfg.get("workers", "auto"),
+                    heap_mb=args.heap_mb or sp_cfg.get("heap_mb", "auto"),
+                    game_timeout_sec=int(sp_cfg.get("game_timeout_sec", 300)),
+                    game_format=fmt_spec.forge_game_type,
+                    num_players=fmt_spec.num_players,
+                )
+                min_delta = float(ar_cfg.get("promote_min_delta", 0.0))
+                promoted = arena_summary["complete_pairs"] > 0 and arena_summary["win_rate_diff"] >= min_delta
+            elif gating_mode == "continuous":
+                promoted = True
 
             if bool(ar_cfg.get("also_benchmark_forge", False)):
                 forge_arena_summary = evaluate_paired_arena(
@@ -704,7 +831,7 @@ def _run_single_iteration(
 
             if promoted:
                 copy_model_bundle(cand_pt, cand_json, champ_pt, champ_json)
-                _maybe_pack_studio_zip(champ_json, "champion_v5_onnx.zip")
+                _maybe_pack_studio_zip(champ_json, "champion_v8_onnx.zip" if _is_v8_cfg(cfg) else "champion_v5_onnx.zip")
                 state["champion_iter"] = it
                 print(f"[loop] Iter {it}: PROMOTED iter_{it:03d} -> champion", flush=True)
             else:
@@ -734,6 +861,7 @@ def _run_single_iteration(
             "iter": it,
             "nn_value_weight": round(nn_w, 4),
             "delegate_penalty": round(del_pen, 4),
+            "gumbel_c_scale": round(eff_c_scale, 4),
             "selfplay": sp_summary,
             "train_final": train_report["final"],
             "arena": arena_summary,
@@ -752,10 +880,14 @@ def cmd_eval(args: argparse.Namespace) -> None:
     eval_decks = list(cfg["decks"][args.deck_split])
     train_decks = list(cfg["decks"]["train"])
     eval_mcts = _eval_mcts_cfg(cfg)
+    nn_w_default = min(
+        float(eval_mcts.get("nn_value_weight_max", 0.5)),
+        float(eval_mcts.get("nn_value_weight_cap", 1.0)),
+    )
     nn_w = (
         float(args.nn_value_weight)
         if args.nn_value_weight is not None
-        else float(eval_mcts.get("nn_value_weight_max", 0.5))
+        else nn_w_default
     )
     shard_idx, num_shards = 0, 1
     shard_spec = getattr(args, "shard", None)
@@ -828,7 +960,8 @@ def cmd_collect_teacher(args: argparse.Namespace) -> None:
     priority_rate = float(args.priority_rate if args.priority_rate is not None else pt_cfg.get("priority_rate", 0.35))
     combat_rate = float(args.combat_rate if args.combat_rate is not None else pt_cfg.get("combat_rate", 0.80))
     seed = int(args.seed if args.seed is not None else pt_cfg.get("seed", int(cfg.get("seed", 20261203)) + 90001))
-    v5_teacher = bool(getattr(args, "v5", False) or pt_cfg.get("v5_teacher", False) or _is_v5_cfg(cfg))
+    v8_teacher = bool(getattr(args, "v8", False) or pt_cfg.get("v8_teacher", False) or _is_v8_cfg(cfg))
+    v5_teacher = bool(v8_teacher or getattr(args, "v5", False) or pt_cfg.get("v5_teacher", False) or _is_v5_cfg(cfg))
 
     summary = run_teacher_corpus(
         out_dir=out_dir,
@@ -846,6 +979,7 @@ def cmd_collect_teacher(args: argparse.Namespace) -> None:
         resume=bool(args.resume),
         brackets=train_brackets,
         v5_teacher=v5_teacher,
+        v8_teacher=v8_teacher,
         game_format=fmt_spec.forge_game_type,
         num_players=fmt_spec.num_players,
     )
@@ -868,6 +1002,7 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
     pt_cfg = dict(cfg.get("pretrain", {}))
     tr_base = dict(cfg.get("training", {}))
     sp_cfg = cfg.get("selfplay", {})
+    is_v8 = _is_v8_cfg(cfg)
     is_v5 = _is_v5_cfg(cfg)
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -896,7 +1031,12 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
         "value_loss_weight": float(pt_cfg.get("value_loss_weight", 0.50)),
         "value_trunk_grad_scale": float(pt_cfg.get("value_trunk_grad_scale", 0.25)),
         "aux_delta_weight": float(pt_cfg.get("aux_delta_weight", 0.15 if is_v5 else 0.0)),
+        "aux_belief_weight": float(pt_cfg.get("aux_belief_weight", tr_base.get("aux_belief_weight", 0.0))),
+        "oracle_critic_weight": float(pt_cfg.get("oracle_critic_weight", tr_base.get("oracle_critic_weight", 0.0))),
+        "oracle_distill_beta": float(pt_cfg.get("oracle_distill_beta", tr_base.get("oracle_distill_beta", 0.0))),
         "ar_pointer_weight": float(pt_cfg.get("ar_pointer_weight", 0.50 if is_v5 else 0.0)),
+        "seat_prior_calib_weight": float(pt_cfg.get("seat_prior_calib_weight", tr_base.get("seat_prior_calib_weight", 0.0))),
+        "ema_decay": float(pt_cfg.get("ema_decay", tr_base.get("ema_decay", 0.0))),
         "max_value_steps_per_game": int(pt_cfg.get("max_value_steps_per_game", 12)),
         "entity_dropout": float(pt_cfg.get("entity_dropout", 0.20)),
         "state_noise_std": float(pt_cfg.get("state_noise_std", 0.02)),
@@ -906,7 +1046,7 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
         "val_min_games": int(pt_cfg.get("val_min_games", 8)),
         "save_best_val": bool(pt_cfg.get("save_best_val", True)),
         "val_patience": int(pt_cfg.get("val_patience", 2)),
-        # Pure supervised Stage 0 BC + Value + V5 Cardsformer Delta + AR Pointer
+        # Pure supervised Stage 0 BC + Value + V5/V8 Cardsformer Delta + AR Pointer
         "awr_weight": 0.0,
         "awr_kl_weight": 0.0,
         "entropy_weight": 0.0,
@@ -927,7 +1067,7 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
         nn_value_weight=0.0,
     )
 
-    stem = "pretrain_v5" if is_v5 else "pretrain_v4"
+    stem = "pretrain_v8" if is_v8 else ("pretrain_v5" if is_v5 else "pretrain_v4")
     out_pt = out_dir / f"{stem}.pt"
     out_json = out_dir / f"{stem}.json"
     meta = {
@@ -1034,13 +1174,16 @@ def cmd_selfplay(args: argparse.Namespace) -> None:
         if non_zero:
             history_ckpts = non_zero
     sp_dir = Path(args.out_dir).resolve() if getattr(args, "out_dir", None) else (run_dir / f"iter_{it:03d}" / "selfplay")
+    active_decks, active_brackets = _active_train_decks(cfg, it)
+    eff_c_scale = _next_gumbel_c_scale(mcts_cfg, state, iteration=it)
+    eff_mcts_cfg = {**mcts_cfg, "gumbel_c_scale": eff_c_scale}
     run_selfplay_iteration(
         out_dir=sp_dir,
         model_json=active_model_json,
-        decks=list(cfg["decks"]["train"]),
+        decks=active_decks,
         num_games=int(args.games or sp_cfg.get("games_per_iter", 36)),
         seed=int(cfg.get("seed", 20261205)) + it * 10007,
-        mcts_cfg=mcts_cfg,
+        mcts_cfg=eff_mcts_cfg,
         nn_value_weight=nn_w,
         forge_dir=Path(args.forge_dir) if args.forge_dir else None,
         deck_dir=deck_dir,
@@ -1054,12 +1197,15 @@ def cmd_selfplay(args: argparse.Namespace) -> None:
         history_ckpts=history_ckpts,
         avoidable_delegate_penalty=del_pen,
         fast_games=int(args.fast_games if args.fast_games is not None else sp_cfg.get("fast_games_per_iter", 0)),
-        brackets=cfg.get("decks", {}).get("train_brackets"),
+        brackets=active_brackets,
         shard_index=shard_idx,
         num_shards=num_shards,
         gzip_output=bool(getattr(args, "gzip", False)),
         game_format=fmt_spec.forge_game_type,
         num_players=fmt_spec.num_players,
+        fast_record_all_seats=bool(sp_cfg.get("fast_record_all_seats", False)),
+        pfsp_ckpt_stats=state.get("pfsp_ckpt_stats"),
+        pfsp_deck_stats=state.get("pfsp_deck_stats"),
     )
 
 
@@ -1098,6 +1244,7 @@ def cmd_train_step(args: argparse.Namespace) -> None:
         anchor_max_games=int(tr_cfg.get("anchor_max_games", 180)) if anchor_dirs else 0,
         anchor_weight=float(tr_cfg.get("anchor_weight", 0.40)),
         anchor_seed=base_seed + it * 7919,
+        td_n_steps=int(tr_cfg.get("td_n_steps", 4)),
     )
     model, _ = load_any_checkpoint(latest_pt, device="cpu")
     report = train_alphazero_step(
@@ -1118,7 +1265,7 @@ def cmd_train_step(args: argparse.Namespace) -> None:
     copy_model_bundle(cand_pt, cand_json, latest_pt, latest_json)
     if getattr(args, "promote", False):
         copy_model_bundle(cand_pt, cand_json, champ_pt, champ_json)
-        _maybe_pack_studio_zip(champ_json, "champion_v5_onnx.zip")
+        _maybe_pack_studio_zip(champ_json, "champion_v8_onnx.zip" if _is_v8_cfg(cfg) else "champion_v5_onnx.zip")
     print(f"[train-step] Saved iter_{it:03d} and updated latest -> {latest_json}", flush=True)
 
 
@@ -1143,8 +1290,6 @@ def cmd_actor_loop(args: argparse.Namespace) -> None:
         state_path=run_dir / f"cu_budget_actor_{actor_id}.json",
     )
 
-    train_decks = list(cfg["decks"]["train"])
-    train_brackets = cfg.get("decks", {}).get("train_brackets")
     sp_cfg = cfg["selfplay"]
     mcts_cfg = cfg["mcts"]
     base_seed = int(cfg.get("seed", 20261205))
@@ -1170,16 +1315,19 @@ def cmd_actor_loop(args: argparse.Namespace) -> None:
         cur_iter = int(st.get("last_completed_iter", 0)) + 1
         nn_w = _nn_value_weight_for_iter(mcts_cfg, cur_iter, st)
         del_pen = _next_delegate_penalty(mcts_cfg, st)
+        eff_c_scale = _next_gumbel_c_scale(mcts_cfg, st, iteration=cur_iter)
+        eff_mcts_cfg = {**mcts_cfg, "gumbel_c_scale": eff_c_scale}
+        active_decks, active_brackets = _active_train_decks(cfg, cur_iter)
         history_ckpts = sorted((run_dir / "checkpoints").glob("iter_*.json"))
 
         fmt_spec, deck_dir = _resolve_format_and_decks(cfg, args)
         summary = run_selfplay_iteration(
             out_dir=b_dir,
             model_json=snap_json,
-            decks=train_decks,
+            decks=active_decks,
             num_games=batch_games,
             seed=base_seed + seq * 13337 + abs(hash(actor_id)) % 997,
-            mcts_cfg=mcts_cfg,
+            mcts_cfg=eff_mcts_cfg,
             nn_value_weight=nn_w,
             forge_dir=Path(args.forge_dir) if args.forge_dir else None,
             deck_dir=deck_dir,
@@ -1193,9 +1341,12 @@ def cmd_actor_loop(args: argparse.Namespace) -> None:
             history_ckpts=history_ckpts,
             avoidable_delegate_penalty=del_pen,
             fast_games=fast_games,
-            brackets=train_brackets,
+            brackets=active_brackets,
             game_format=fmt_spec.forge_game_type,
             num_players=fmt_spec.num_players,
+            fast_record_all_seats=bool(sp_cfg.get("fast_record_all_seats", False)),
+            pfsp_ckpt_stats=st.get("pfsp_ckpt_stats"),
+            pfsp_deck_stats=st.get("pfsp_deck_stats"),
         )
         # Clean temporary snapshot copy to save Drive space, then write atomic done marker
         shutil.rmtree(snap_dir, ignore_errors=True)
@@ -1211,7 +1362,7 @@ def cmd_actor_loop(args: argparse.Namespace) -> None:
 
 
 def cmd_learner_loop(args: argparse.Namespace) -> None:
-    """Decoupled GPU Learner daemon: watches `actor_queue/`, trains V5 Transformer, exports ONNX + Studio `.zip`."""
+    """Decoupled GPU Learner daemon: watches `actor_queue/`, trains V5/V8 Transformer, exports ONNX + Studio `.zip`."""
     from .model import load_any_checkpoint
     from .replay_buffer import load_replay_window
     from .train import save_training_report, train_alphazero_step
@@ -1285,6 +1436,7 @@ def cmd_learner_loop(args: argparse.Namespace) -> None:
             anchor_max_games=int(tr_cfg.get("anchor_max_games", 180)) if anchor_dirs else 0,
             anchor_weight=float(tr_cfg.get("anchor_weight", 0.40)),
             anchor_seed=base_seed + it * 7919,
+            td_n_steps=int(tr_cfg.get("td_n_steps", 4)),
         )
         model, _ = load_any_checkpoint(latest_pt, device="cpu")
         report = train_alphazero_step(
@@ -1492,6 +1644,7 @@ def main(argv: list[str] | None = None) -> None:
     p_teacher.add_argument("--combat-rate", type=float, default=None, help="Combat recording rate (default 0.80)")
     p_teacher.add_argument("--seed", type=int, default=None)
     p_teacher.add_argument("--v5", action="store_true", help="Force V5 TacticalTeacher + 80-dim entity + delta logging")
+    p_teacher.add_argument("--v8", action="store_true", help="Force V8 TacticalTeacher + 26-dim opp history + 6-dim belief logging")
     p_teacher.add_argument("--forge-dir", help="Path to compiled Forge checkout")
     p_teacher.add_argument("--workers", help="Parallel JVMs (int or 'auto')")
     p_teacher.add_argument("--heap-mb", help="Per-JVM heap MB (int or 'auto')")

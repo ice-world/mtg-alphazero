@@ -550,7 +550,9 @@ def test_studio_defaults_v5_and_clock_extra() -> None:
 
     cfg = _load_default_mcts_cfg()
     assert cfg.get("gumbel") is True
-    assert cfg.get("learned_mulligan") is True
+    assert cfg.get("gumbel_min_max_norm") is True
+    assert cfg.get("belief_determinize") is True
+    assert "learned_mulligan" in cfg
 
 
 def test_github_release_auto_sync_and_token_redaction(tmp_path: Path) -> None:

@@ -32,6 +32,8 @@ logs/
 *.tar.gz
 *.tar.bz2
 *.zip
+weights/
+checkpoints/oracle_text_dense32_int8.bin
 
 # Keep lightweight frozen baseline JSON checkpoints
 !checkpoints/*.json

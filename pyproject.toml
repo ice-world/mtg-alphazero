@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mtg-alphazero"
-version = "0.2.0"
-description = "Open-source AlphaZero + Open-Loop Gumbel MCTS + Entity Transformer framework for Magic: The Gathering across any format on Forge"
+version = "0.3.0"
+description = "Open-source AlphaZero + Belief-IS-MCTS + Entity Transformer framework for Magic: The Gathering across any format on Forge"
 readme = "README.md"
 license = {text = "GPL-3.0-or-later"}
 requires-python = ">=3.10"

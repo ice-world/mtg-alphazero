@@ -38,6 +38,11 @@ from .features import (
     V5_MAX_ENTITIES,
     V5_OPP_DIM,
     V5_OPP_FEATURES,
+    V7_BELIEF_DIM,
+    V8_BELIEF_DIM,
+    V8_BELIEF_FEATURES,
+    V8_OPP_DIM,
+    V8_OPP_FEATURES,
 )
 
 MODEL_FORMAT = "alphazero_mlp_v1"
@@ -952,11 +957,12 @@ class _V5TransformerBlock(nn.Module):
 
 
 class _V5EncoderOnnxWrapper(nn.Module):
-    """Exportable Graph 1 (`v5_encoder.onnx`): runs 1x per state and caches contextual entity embeddings."""
+    """Exportable Graph 1 (`v5_encoder.onnx`): runs 1x per state and caches contextual entity embeddings (+ V8 belief probs)."""
 
-    def __init__(self, net: "AlphaZeroV5TransformerNet") -> None:
+    def __init__(self, net: "AlphaZeroV5TransformerNet", export_belief: bool = False) -> None:
         super().__init__()
         self.net = net
+        self.export_belief = bool(export_belief)
 
     def forward(
         self,
@@ -965,9 +971,9 @@ class _V5EncoderOnnxWrapper(nn.Module):
         seat_alive: torch.Tensor,
         entities: torch.Tensor,
         entity_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         enc = self.net.encode_v5(global_state, opponents, seat_alive, entities, entity_mask)
-        return (
+        base = (
             enc["seats"],
             enc["table_ctx"],
             enc["ent_h"],
@@ -976,6 +982,9 @@ class _V5EncoderOnnxWrapper(nn.Module):
             enc["seat_win_probs"],
             enc["values"],
         )
+        if self.export_belief:
+            return base + (enc["opp_belief_probs"],)
+        return base
 
 
 class _V5PointerOnnxWrapper(nn.Module):
@@ -1015,16 +1024,17 @@ class _V5PointerOnnxWrapper(nn.Module):
 
 
 class AlphaZeroV5TransformerNet(nn.Module):
-    """V5 4-Layer Entity Transformer + AlphaStar Autoregressive Pointer Head + Cardsformer Aux Head.
+    """V5/V7/V8 4-Layer Entity Transformer + AlphaStar Autoregressive Pointer + Exported Belief + Privileged Oracle Critic.
 
     - Encodes [1 self + 3 opp + up to 64 card entities] via L Pre-LN Multi-Head Self-Attention blocks
       so cards attend directly to other cards (synergy/combo awareness across hand, board, stack, gy, top-lib).
     - Decodes arbitrary single-step or multi-step combinatorial decisions (Priority, Combat, Multi-Target,
       Multi-Mode/Spree, Redirection, Scry/Surveil/Brainstorm, Pitch/Exile/Convoke, Mulligan) via a shared
       Bilinear + Fused Autoregressive Pointer Head returning `(logits, next_ar_ctx)`.
-    - Includes a training-only Cardsformer 8-dim post-action state-delta prediction head (0 ONNX overhead).
-    - Exports as a two-graph C++ ONNX Runtime bundle (`*_encoder.onnx`, `*_pointer.onnx`, manifest `.json`)
-      verified to `< 1e-5` max abs diff between PyTorch and Java `OnnxV5Net`.
+    - Exports `opp_belief_probs` (`[B, 3, belief_dim]`) from pure-public state in `*_encoder.onnx` to drive V8
+      `Belief-IS-MCTS` & `Root GT-CFR` without reading any hidden opponent card.
+    - Includes training-only Cardsformer 8-dim state-delta head and Suphx Privileged Oracle Critic head
+      (NEVER exported to ONNX; zero inference hidden-info leakage).
     """
 
     model_format: str = MODEL_FORMAT_V5
@@ -1041,6 +1051,7 @@ class AlphaZeroV5TransformerNet(nn.Module):
         entity_dim: int = V5_ENTITY_DIM,
         action_dim: int = V5_ACTION_DIM,
         aux_delta_dim: int = V5_AUX_DELTA_DIM,
+        belief_dim: int = V7_BELIEF_DIM,
         dropout: float = 0.05,
         value_dropout: float = 0.25,
     ) -> None:
@@ -1058,6 +1069,7 @@ class AlphaZeroV5TransformerNet(nn.Module):
         self.entity_dim = entity_dim
         self.action_dim = action_dim
         self.aux_delta_dim = aux_delta_dim
+        self.belief_dim = max(V7_BELIEF_DIM, int(belief_dim))
         self.dropout_p = max(0.0, min(0.4, float(dropout)))
         self.value_dropout = max(0.0, min(0.6, float(value_dropout)))
 
@@ -1107,6 +1119,17 @@ class AlphaZeroV5TransformerNet(nn.Module):
         self.delta_fc1 = nn.Linear(2 * hidden_dim, hidden_dim)
         self.delta_fc2 = nn.Linear(hidden_dim, aux_delta_dim)
 
+        # Opponent Tactical Hand Belief Head (3-dim in V7, 6-dim in V8; sigmoid probs exported in ONNX for Belief-IS-MCTS)
+        belief_hidden = max(32, hidden_dim // 2)
+        self.belief_fc1 = nn.Linear(hidden_dim, belief_hidden)
+        self.belief_fc2 = nn.Linear(belief_hidden, self.belief_dim)
+
+        # Training-only V8 Suphx Privileged Oracle Critic (NEVER exported to ONNX; zero inference hidden-info leakage!)
+        # Combines public per-seat embeddings with posterior true opponent tactical hand summaries -> 4-seat win logits
+        oracle_in_dim = hidden_dim + opp_slots * self.belief_dim
+        self.oracle_fc1 = nn.Linear(oracle_in_dim, val_hidden)
+        self.oracle_fc2 = nn.Linear(val_hidden, 1)
+
     def encode_v5(
         self,
         global_state: torch.Tensor,
@@ -1116,7 +1139,7 @@ class AlphaZeroV5TransformerNet(nn.Module):
         entity_mask: torch.Tensor,
         value_trunk_grad_scale: float = 1.0,
     ) -> dict[str, torch.Tensor]:
-        """Run the L-layer Entity Transformer once per state and produce value + cached embeddings."""
+        """Run the L-layer Entity Transformer once per state and produce value + belief + cached embeddings."""
         alive = seat_alive.float()  # [B, 4]
         e_mask = entity_mask.float()  # [B, E] (E >= 1)
 
@@ -1155,6 +1178,8 @@ class AlphaZeroV5TransformerNet(nn.Module):
         u0_val = val_seats[:, 0]
         rank_logits = self.rank_fc(u0_val)
         turns_pred = self.turns_fc(u0_val).squeeze(-1)
+        opp_belief_logits = self.belief_fc2(F.silu(self.belief_fc1(val_seats[:, 1:4, :])))
+        opp_belief_probs = torch.sigmoid(opp_belief_logits) * alive[:, 1:4].unsqueeze(-1)
 
         return {
             "seats": seats,
@@ -1167,6 +1192,36 @@ class AlphaZeroV5TransformerNet(nn.Module):
             "values": values,
             "rank_logits": rank_logits,
             "turns_pred": turns_pred,
+            "opp_belief_logits": opp_belief_logits,
+            "opp_belief_probs": opp_belief_probs,
+        }
+
+    def oracle_critic_forward(
+        self,
+        seats: torch.Tensor,
+        seat_alive: torch.Tensor,
+        true_opp_hand: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Training-only V8 Suphx Privileged Oracle Critic (NEVER exported to ONNX).
+
+        Detaches the shared public trunk so privileged opponent-hand gradients NEVER leak back into
+        the public Transformer encoder, while training a sharp low-variance teacher distribution
+        `oracle_seat_probs` for asymmetric KL distillation + single-step TD-advantage AWR.
+        """
+        alive = seat_alive.float()  # [B, 4]
+        bsz = seats.size(0)
+        opp_alive = alive[:, 1:4].unsqueeze(-1)  # [B, 3, 1]
+        priv = (true_opp_hand.float() * opp_alive).reshape(bsz, 1, self.opp_slots * self.belief_dim).expand(bsz, 4, -1)
+        # Strictly detach public trunk so privileged hand info can only teach via the explicit KL distillation target
+        s_det = F.dropout(seats.detach(), p=self.value_dropout, training=self.training)
+        oh = F.dropout(F.silu(self.oracle_fc1(torch.cat([s_det, priv], dim=-1))), p=self.value_dropout, training=self.training)
+        oracle_logits = self.oracle_fc2(oh).squeeze(-1) + (1.0 - alive) * (-1e9)
+        oracle_probs = torch.softmax(oracle_logits, dim=-1)
+        oracle_values = 2.0 * oracle_probs[:, 0] - 1.0
+        return {
+            "oracle_seat_logits": oracle_logits,
+            "oracle_seat_probs": oracle_probs,
+            "oracle_values": oracle_values,
         }
 
     def pointer_step_v5(
@@ -1358,8 +1413,9 @@ class AlphaZeroV5TransformerNet(nn.Module):
         manifest_path: Path | str,
         metadata: dict[str, Any] | None = None,
         opset_version: int = 17,
+        export_belief: bool | None = None,
     ) -> Path:
-        """Export V5 dual-graph ONNX bundle (`*_encoder.onnx`, `*_pointer.onnx`) + manifest JSON."""
+        """Export V5/V8 dual-graph ONNX bundle (`*_encoder.onnx`, `*_pointer.onnx`) + manifest JSON."""
         manifest_p = Path(manifest_path)
         manifest_p.parent.mkdir(parents=True, exist_ok=True)
         stem = manifest_p.stem
@@ -1368,12 +1424,18 @@ class AlphaZeroV5TransformerNet(nn.Module):
         enc_path = manifest_p.parent / enc_name
         ptr_path = manifest_p.parent / ptr_name
 
+        include_belief = (
+            bool(export_belief)
+            if export_belief is not None
+            else (self.belief_dim >= V8_BELIEF_DIM or self.opp_dim >= V8_OPP_DIM)
+        )
+
         was_training = self.training
         orig_device = next(self.parameters()).device
         self.eval()
         self.to("cpu")
         try:
-            enc_wrapper = _V5EncoderOnnxWrapper(self).eval()
+            enc_wrapper = _V5EncoderOnnxWrapper(self, export_belief=include_belief).eval()
             ptr_wrapper = _V5PointerOnnxWrapper(self).eval()
 
             d_global = torch.zeros((1, self.global_dim), dtype=torch.float32)
@@ -1382,27 +1444,41 @@ class AlphaZeroV5TransformerNet(nn.Module):
             d_ent = torch.zeros((1, 4, self.entity_dim), dtype=torch.float32)
             d_emask = torch.ones((1, 4), dtype=torch.float32)
 
+            enc_output_names = [
+                "seats",
+                "table_ctx",
+                "ent_h",
+                "ent_mean",
+                "init_ar_ctx",
+                "seat_win_probs",
+                "values",
+            ]
+            enc_dynamic_axes: dict[str, dict[int, str]] = {
+                "global_state": {0: "B"},
+                "opponents": {0: "B"},
+                "seat_alive": {0: "B"},
+                "entities": {0: "B", 1: "E"},
+                "entity_mask": {0: "B", 1: "E"},
+                "seats": {0: "B"},
+                "table_ctx": {0: "B"},
+                "ent_h": {0: "B", 1: "E"},
+                "ent_mean": {0: "B"},
+                "init_ar_ctx": {0: "B"},
+                "seat_win_probs": {0: "B"},
+                "values": {0: "B"},
+            }
+            if include_belief:
+                enc_output_names.append("opp_belief_probs")
+                enc_dynamic_axes["opp_belief_probs"] = {0: "B"}
+
             with torch.no_grad():
                 torch.onnx.export(
                     enc_wrapper,
                     (d_global, d_opp, d_alive, d_ent, d_emask),
                     str(enc_path),
                     input_names=["global_state", "opponents", "seat_alive", "entities", "entity_mask"],
-                    output_names=["seats", "table_ctx", "ent_h", "ent_mean", "init_ar_ctx", "seat_win_probs", "values"],
-                    dynamic_axes={
-                        "global_state": {0: "B"},
-                        "opponents": {0: "B"},
-                        "seat_alive": {0: "B"},
-                        "entities": {0: "B", 1: "E"},
-                        "entity_mask": {0: "B", 1: "E"},
-                        "seats": {0: "B"},
-                        "table_ctx": {0: "B"},
-                        "ent_h": {0: "B", 1: "E"},
-                        "ent_mean": {0: "B"},
-                        "init_ar_ctx": {0: "B"},
-                        "seat_win_probs": {0: "B"},
-                        "values": {0: "B"},
-                    },
+                    output_names=enc_output_names,
+                    dynamic_axes=enc_dynamic_axes,
                     opset_version=opset_version,
                     do_constant_folding=True,
                     dynamo=False,
@@ -1470,15 +1546,17 @@ class AlphaZeroV5TransformerNet(nn.Module):
             "entity_dim": self.entity_dim,
             "max_entities": V5_MAX_ENTITIES,
             "action_dim": self.action_dim,
+            "belief_dim": self.belief_dim,
             "hidden_dim": self.d_model,
             "num_layers": self.num_layers,
             "num_heads": self.num_heads,
             "ffn_dim": self.ffn_dim,
             "global_features": list(V5_GLOBAL_FEATURES[: self.global_dim]),
-            "opp_features": list(V5_OPP_FEATURES[: self.opp_dim]),
+            "opp_features": list(V8_OPP_FEATURES[: self.opp_dim]),
             "entity_features": list(V5_ENTITY_FEATURES[: self.entity_dim]),
             "action_features": list(V5_ACTION_FEATURES[: self.action_dim]),
             "aux_delta_features": list(V5_AUX_DELTA_FEATURES[: self.aux_delta_dim]),
+            "belief_features": list(V8_BELIEF_FEATURES[: self.belief_dim]),
         }
         if metadata:
             payload["metadata"] = metadata
@@ -1486,8 +1564,38 @@ class AlphaZeroV5TransformerNet(nn.Module):
         return manifest_p
 
     def export_java_json(self, path: Path | str, metadata: dict[str, Any] | None = None) -> Path:
-        """Unified export entry point: for V5, writes ONNX dual-graph + manifest JSON at `path`."""
+        """Unified export entry point: for V5/V8, writes ONNX dual-graph + manifest JSON at `path`."""
         return self.export_onnx_v5(path, metadata=metadata)
+
+    def warm_start_from_v7_checkpoint(self, path: Path | str) -> dict[str, Any]:
+        """Smoothly inflate a V5/V7 checkpoint (opp_dim=20, belief_dim=3) into a V8 model (opp_dim=26, belief_dim=6).
+
+        Copies all matching Transformer, Pointer, Value, Delta, and slots 0..19 of `opp_fc` + slots 0..2 of `belief_fc2`
+        exactly, zero-initializing only the newly added V8 input/output slices so initial policy/value/belief behavior
+        matches the V7 teacher identically before fine-tuning!
+        """
+        src_model, meta = load_any_checkpoint(path, device="cpu")
+        if not isinstance(src_model, AlphaZeroV5TransformerNet):
+            raise TypeError(f"Expected AlphaZeroV5TransformerNet checkpoint, got {type(src_model).__name__}")
+        src_sd = src_model.state_dict()
+        dst_sd = self.state_dict()
+        with torch.no_grad():
+            for k, dst_t in dst_sd.items():
+                if k not in src_sd:
+                    continue
+                src_t = src_sd[k]
+                if src_t.shape == dst_t.shape:
+                    dst_t.copy_(src_t)
+                elif k == "opp_fc.weight" and src_t.size(0) == dst_t.size(0) and src_t.size(1) <= dst_t.size(1):
+                    dst_t.zero_()
+                    dst_t[:, : src_t.size(1)].copy_(src_t)
+                elif k == "belief_fc2.weight" and src_t.size(1) == dst_t.size(1) and src_t.size(0) <= dst_t.size(0):
+                    dst_t.zero_()
+                    dst_t[: src_t.size(0), :].copy_(src_t)
+                elif k == "belief_fc2.bias" and src_t.size(0) <= dst_t.size(0):
+                    dst_t.zero_()
+                    dst_t[: src_t.size(0)].copy_(src_t)
+        return meta
 
     def save_bundle(self, pt_path: Path | str, json_path: Path | str, metadata: dict[str, Any] | None = None) -> None:
         pt_p = Path(pt_path)
@@ -1501,6 +1609,7 @@ class AlphaZeroV5TransformerNet(nn.Module):
                 "entity_dim": self.entity_dim,
                 "action_dim": self.action_dim,
                 "aux_delta_dim": self.aux_delta_dim,
+                "belief_dim": self.belief_dim,
                 "hidden_dim": self.d_model,
                 "num_layers": self.num_layers,
                 "num_heads": self.num_heads,
@@ -1529,9 +1638,10 @@ class AlphaZeroV5TransformerNet(nn.Module):
 def build_model(
     model_cfg: dict[str, Any],
 ) -> AlphaZeroPolicyValueNet | AlphaZeroV3Net | AlphaZeroV4Net | AlphaZeroV5TransformerNet:
-    """Instantiate V5 Transformer, V4 entity-attention, V3 relational attention, or legacy V1 MLP."""
+    """Instantiate V8/V5 Transformer, V4 entity-attention, V3 relational attention, or legacy V1 MLP."""
     arch = str(model_cfg.get("arch", "v4")).lower()
-    if arch in ("v5", "v5_transformer", MODEL_FORMAT_V5, MODEL_FORMAT_V5_ONNX):
+    if arch in ("v8", "v8_transformer", "v5", "v5_transformer", MODEL_FORMAT_V5, MODEL_FORMAT_V5_ONNX):
+        is_v8 = arch in ("v8", "v8_transformer")
         hidden_dim = int(model_cfg.get("hidden_dim", 256))
         return AlphaZeroV5TransformerNet(
             hidden_dim=hidden_dim,
@@ -1540,10 +1650,11 @@ def build_model(
             ffn_dim=int(model_cfg.get("ffn_dim", 2 * hidden_dim)),
             global_dim=int(model_cfg.get("global_dim", V5_GLOBAL_DIM)),
             opp_slots=int(model_cfg.get("opp_slots", OPP_SLOTS)),
-            opp_dim=int(model_cfg.get("opp_dim", V5_OPP_DIM)),
+            opp_dim=int(model_cfg.get("opp_dim", V8_OPP_DIM if is_v8 else V5_OPP_DIM)),
             entity_dim=int(model_cfg.get("entity_dim", V5_ENTITY_DIM)),
             action_dim=int(model_cfg.get("action_dim", V5_ACTION_DIM)),
             aux_delta_dim=int(model_cfg.get("aux_delta_dim", V5_AUX_DELTA_DIM)),
+            belief_dim=int(model_cfg.get("belief_dim", V8_BELIEF_DIM if is_v8 else V7_BELIEF_DIM)),
             dropout=float(model_cfg.get("dropout", 0.05)),
             value_dropout=float(model_cfg.get("value_dropout", 0.25)),
         )
@@ -1581,7 +1692,7 @@ def load_any_checkpoint(
     path: Path | str,
     device: torch.device | str = "cpu",
 ) -> tuple[AlphaZeroPolicyValueNet | AlphaZeroV3Net | AlphaZeroV4Net | AlphaZeroV5TransformerNet, dict[str, Any]]:
-    """Load V1, V3, V4, or V5 checkpoint from .pt bundle or exported .json file."""
+    """Load V1, V3, V4, V5, V7, or V8 checkpoint from .pt bundle or exported .json file."""
     p = Path(path)
     if p.suffix == ".json":
         obj = json.loads(p.read_text(encoding="utf-8"))
@@ -1641,6 +1752,13 @@ def load_any_checkpoint(
     ckpt = torch.load(p, map_location=device, weights_only=True)
     fmt = ckpt.get("format", MODEL_FORMAT)
     if fmt == MODEL_FORMAT_V5:
+        sd_raw = ckpt["state_dict"]
+        inferred_belief_dim = int(
+            ckpt.get(
+                "belief_dim",
+                sd_raw["belief_fc2.bias"].shape[0] if "belief_fc2.bias" in sd_raw else V7_BELIEF_DIM,
+            )
+        )
         model = AlphaZeroV5TransformerNet(
             hidden_dim=int(ckpt["hidden_dim"]),
             num_layers=int(ckpt.get("num_layers", 4)),
@@ -1652,10 +1770,14 @@ def load_any_checkpoint(
             entity_dim=int(ckpt["entity_dim"]),
             action_dim=int(ckpt["action_dim"]),
             aux_delta_dim=int(ckpt.get("aux_delta_dim", V5_AUX_DELTA_DIM)),
+            belief_dim=inferred_belief_dim,
             dropout=float(ckpt.get("dropout", 0.05)),
             value_dropout=float(ckpt.get("value_dropout", 0.25)),
         )
-        model.load_state_dict(ckpt["state_dict"])
+        missing, unexpected = model.load_state_dict(sd_raw, strict=False)
+        bad_missing = [k for k in missing if not k.startswith(("belief_fc1.", "belief_fc2.", "oracle_fc1.", "oracle_fc2."))]
+        if bad_missing or unexpected:
+            raise RuntimeError(f"V5/V8 state_dict mismatch: missing={bad_missing}, unexpected={unexpected}")
         model.to(device)
         return model, ckpt.get("metadata", {})
     if fmt == MODEL_FORMAT_V4:

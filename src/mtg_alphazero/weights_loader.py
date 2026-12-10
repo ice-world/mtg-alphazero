@@ -22,8 +22,8 @@ from .forge_env import REPO_ROOT
 DEFAULT_STUDIO_WEIGHTS_DIR = REPO_ROOT / ".runtime" / "studio_weights"
 SYNC_CONFIG_FILENAME = "studio_sync.json"
 DEFAULT_GITHUB_REPO = os.environ.get("MTG_ALPHAZERO_GITHUB_REPO", "ice-world/mtg-alphazero")
-DEFAULT_GITHUB_TAG = os.environ.get("MTG_ALPHAZERO_GITHUB_TAG", "v5-latest")
-DEFAULT_GITHUB_ASSET = "champion_v5_onnx.zip"
+DEFAULT_GITHUB_TAG = os.environ.get("MTG_ALPHAZERO_GITHUB_TAG", "v0.3.0")
+DEFAULT_GITHUB_ASSET = "champion_v8_onnx.zip"
 VALID_JSON_FORMATS = {"alphazero_mlp_v1", "alphazero_v3_attn", "alphazero_v4_entity", "alphazero_v5_onnx"}
 
 _GDRIVE_PATTERNS = [
@@ -494,7 +494,7 @@ def sync_github_release_weights(
     min_interval_sec: float = 0.0,
     timeout_sec: float = 90.0,
 ) -> dict[str, Any]:
-    """Sync the latest champion checkpoint from a GitHub Release (e.g. `v5-latest` / `champion_v5_onnx.zip`).
+    """Sync the latest champion checkpoint from a GitHub Release (e.g. `v0.3.0` / `champion_v8_onnx.zip`).
 
     Uses lightweight release metadata (`id:updated_at:size`) to skip redundant downloads when already up to date.
     Automatically reuses local `gh auth token`, Windows/macOS `git credential fill`, `GITHUB_TOKEN`, or a saved PAT.
@@ -589,6 +589,37 @@ def sync_github_release_weights(
     prev_iter = cfg.get("last_iteration")
     prev_sha = str(cfg.get("last_sha256") or "")
 
+    def _maybe_sync_dense_oracle_bin() -> bool:
+        """Keep `checkpoints/oracle_text_dense32_int8.bin` synced when the Release provides it (required for V7/V8)."""
+        dense_asset = next((a for a in assets if a.get("name") == "oracle_text_dense32_int8.bin"), None)
+        if dense_asset is None:
+            return False
+        local_bin = REPO_ROOT / "checkpoints" / "oracle_text_dense32_int8.bin"
+        want_size = int(dense_asset.get("size") or 0)
+        if local_bin.is_file() and (want_size <= 0 or local_bin.stat().st_size == want_size):
+            return False
+        d_url = str(dense_asset.get("url") or dense_asset.get("browser_download_url") or "")
+        if not d_url:
+            return False
+        try:
+            d_opener = urllib.request.build_opener(_NoAuthOnCrossHostRedirect())
+            d_req = urllib.request.Request(
+                d_url,
+                headers={**api_headers, "Accept": "application/octet-stream"},
+                method="GET",
+            )
+            with d_opener.open(d_req, timeout=timeout_sec) as d_resp:
+                d_raw = d_resp.read()
+            if len(d_raw) >= 1024:
+                local_bin.parent.mkdir(parents=True, exist_ok=True)
+                tmp_bin = local_bin.with_name(f".{local_bin.name}.tmp.{os.getpid()}")
+                tmp_bin.write_bytes(d_raw)
+                os.replace(tmp_bin, local_bin)
+                return True
+        except Exception:
+            pass
+        return False
+
     # Zero-bandwidth up-to-date check: skip downloading 11MB+ zip when Release asset version matches!
     if (
         same_target
@@ -597,6 +628,7 @@ def sync_github_release_weights(
         and last_path is not None
         and last_path.is_file()
     ):
+        _maybe_sync_dense_oracle_bin()
         info = _inspect_weight_json(last_path)
         info["source"] = f"github:{target_repo}@{target_tag}"
         updated_cfg = save_sync_config(
@@ -642,6 +674,7 @@ def sync_github_release_weights(
         dest_dir=out_dir,
         source=f"github:{target_repo}@{target_tag}",
     )
+    _maybe_sync_dense_oracle_bin()
     new_sha = str(info.get("sha256") or "")
     updated = bool(not prev_sha or new_sha != prev_sha or remote_ver != str(cfg.get("last_remote_version") or ""))
 

@@ -1,0 +1,2216 @@
+{
+  "experiment": "pioneer_v13_frontier",
+  "version": "v0.4.0",
+  "champion_iter": 36,
+  "dev_decks": [
+    "SelesnyaAngels",
+    "GruulVehicles"
+  ],
+  "arenas": [
+    {
+      "iter": 4,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 17,
+        "base_wins": 20,
+        "win_rate_diff": -0.1034,
+        "paired_bootstrap_95": [
+          -0.2414,
+          0.0345
+        ],
+        "mcnemar_p": 0.375,
+        "h2h_cand_wins": 26,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.4483,
+        "h2h_cand_wilson_95": [
+          0.3275,
+          0.5755
+        ],
+        "sweeps_2_0": 1,
+        "splits_1_1": 24,
+        "sweeps_0_2": 4,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 8,
+            "base_wins": 8,
+            "cand_win_rate": 0.5333,
+            "base_win_rate": 0.5333,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 15,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 9,
+            "base_wins": 12,
+            "cand_win_rate": 0.6429,
+            "base_win_rate": 0.8571,
+            "win_rate_diff": -0.2143,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 28
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 22,
+        "base_wins": 11,
+        "win_rate_diff": 0.3793,
+        "paired_bootstrap_95": [
+          0.2069,
+          0.5517
+        ],
+        "mcnemar_p": 0.001,
+        "h2h_cand_wins": 40,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.6897,
+        "h2h_cand_wilson_95": [
+          0.562,
+          0.7938
+        ],
+        "sweeps_2_0": 11,
+        "splits_1_1": 18,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 9,
+            "base_wins": 4,
+            "cand_win_rate": 0.6429,
+            "base_win_rate": 0.2857,
+            "win_rate_diff": 0.3571,
+            "h2h_cand_wins": 19,
+            "h2h_total_games": 28
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 7,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.4667,
+            "win_rate_diff": 0.4,
+            "h2h_cand_wins": 21,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 10,
+        "base_wins": 11,
+        "win_rate_diff": -0.05,
+        "paired_bootstrap_95": [
+          -0.3,
+          0.2
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 19,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.475,
+        "h2h_cand_wilson_95": [
+          0.3294,
+          0.625
+        ],
+        "sweeps_2_0": 3,
+        "splits_1_1": 13,
+        "sweeps_0_2": 4,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 3,
+            "base_wins": 2,
+            "cand_win_rate": 0.3,
+            "base_win_rate": 0.2,
+            "win_rate_diff": 0.1,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 7,
+            "base_wins": 9,
+            "cand_win_rate": 0.7,
+            "base_win_rate": 0.9,
+            "win_rate_diff": -0.2,
+            "h2h_cand_wins": 8,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 8,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 28,
+        "natural_legs": 58,
+        "total_legs": 60,
+        "cand_wins": 16,
+        "base_wins": 17,
+        "win_rate_diff": -0.0357,
+        "paired_bootstrap_95": [
+          -0.25,
+          0.1786
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 27,
+        "h2h_total_games": 56,
+        "h2h_cand_win_rate": 0.4821,
+        "h2h_cand_wilson_95": [
+          0.3567,
+          0.6099
+        ],
+        "sweeps_2_0": 4,
+        "splits_1_1": 19,
+        "sweeps_0_2": 5,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 13,
+            "cand_wins": 8,
+            "base_wins": 6,
+            "cand_win_rate": 0.6154,
+            "base_win_rate": 0.4615,
+            "win_rate_diff": 0.1538,
+            "h2h_cand_wins": 15,
+            "h2h_total_games": 26
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 8,
+            "base_wins": 11,
+            "cand_win_rate": 0.5333,
+            "base_win_rate": 0.7333,
+            "win_rate_diff": -0.2,
+            "h2h_cand_wins": 12,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 27,
+        "base_wins": 12,
+        "win_rate_diff": 0.5,
+        "paired_bootstrap_95": [
+          0.3,
+          0.7
+        ],
+        "mcnemar_p": 0.0003,
+        "h2h_cand_wins": 45,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.75,
+        "h2h_cand_wilson_95": [
+          0.6277,
+          0.8422
+        ],
+        "sweeps_2_0": 16,
+        "splits_1_1": 13,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 4,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.2667,
+            "win_rate_diff": 0.6,
+            "h2h_cand_wins": 24,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 14,
+            "base_wins": 8,
+            "cand_win_rate": 0.9333,
+            "base_win_rate": 0.5333,
+            "win_rate_diff": 0.4,
+            "h2h_cand_wins": 21,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 12,
+        "base_wins": 13,
+        "win_rate_diff": -0.05,
+        "paired_bootstrap_95": [
+          -0.3,
+          0.2
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 19,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.475,
+        "h2h_cand_wilson_95": [
+          0.3294,
+          0.625
+        ],
+        "sweeps_2_0": 3,
+        "splits_1_1": 13,
+        "sweeps_0_2": 4,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 4,
+            "base_wins": 5,
+            "cand_win_rate": 0.4,
+            "base_win_rate": 0.5,
+            "win_rate_diff": -0.1,
+            "h2h_cand_wins": 9,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 8,
+            "base_wins": 8,
+            "cand_win_rate": 0.8,
+            "base_win_rate": 0.8,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 10,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 12,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 19,
+        "base_wins": 22,
+        "win_rate_diff": -0.1,
+        "paired_bootstrap_95": [
+          -0.3,
+          0.1
+        ],
+        "mcnemar_p": 0.5078,
+        "h2h_cand_wins": 27,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.45,
+        "h2h_cand_wilson_95": [
+          0.3309,
+          0.5751
+        ],
+        "sweeps_2_0": 3,
+        "splits_1_1": 21,
+        "sweeps_0_2": 6,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 8,
+            "base_wins": 10,
+            "cand_win_rate": 0.5333,
+            "base_win_rate": 0.6667,
+            "win_rate_diff": -0.1333,
+            "h2h_cand_wins": 13,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 11,
+            "base_wins": 12,
+            "cand_win_rate": 0.7333,
+            "base_win_rate": 0.8,
+            "win_rate_diff": -0.0667,
+            "h2h_cand_wins": 14,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 27,
+        "base_wins": 19,
+        "win_rate_diff": 0.2759,
+        "paired_bootstrap_95": [
+          0.1034,
+          0.4483
+        ],
+        "mcnemar_p": 0.0215,
+        "h2h_cand_wins": 37,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.6379,
+        "h2h_cand_wilson_95": [
+          0.5093,
+          0.7495
+        ],
+        "sweeps_2_0": 9,
+        "splits_1_1": 19,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 12,
+            "base_wins": 10,
+            "cand_win_rate": 0.8571,
+            "base_win_rate": 0.7143,
+            "win_rate_diff": 0.1429,
+            "h2h_cand_wins": 16,
+            "h2h_total_games": 28
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 15,
+            "base_wins": 9,
+            "cand_win_rate": 1.0,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.4,
+            "h2h_cand_wins": 21,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 11,
+        "base_wins": 9,
+        "win_rate_diff": 0.1,
+        "paired_bootstrap_95": [
+          -0.15,
+          0.35
+        ],
+        "mcnemar_p": 0.6875,
+        "h2h_cand_wins": 22,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.55,
+        "h2h_cand_wilson_95": [
+          0.3983,
+          0.6929
+        ],
+        "sweeps_2_0": 4,
+        "splits_1_1": 14,
+        "sweeps_0_2": 2,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 5,
+            "base_wins": 3,
+            "cand_win_rate": 0.5,
+            "base_win_rate": 0.3,
+            "win_rate_diff": 0.2,
+            "h2h_cand_wins": 12,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 6,
+            "base_wins": 6,
+            "cand_win_rate": 0.6,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 10,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 16,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 21,
+        "base_wins": 13,
+        "win_rate_diff": 0.2667,
+        "paired_bootstrap_95": [
+          0.0667,
+          0.4667
+        ],
+        "mcnemar_p": 0.0386,
+        "h2h_cand_wins": 38,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.6333,
+        "h2h_cand_wilson_95": [
+          0.5068,
+          0.7438
+        ],
+        "sweeps_2_0": 10,
+        "splits_1_1": 18,
+        "sweeps_0_2": 2,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 7,
+            "base_wins": 4,
+            "cand_win_rate": 0.4667,
+            "base_win_rate": 0.2667,
+            "win_rate_diff": 0.2,
+            "h2h_cand_wins": 18,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 14,
+            "base_wins": 9,
+            "cand_win_rate": 0.9333,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 22,
+        "base_wins": 13,
+        "win_rate_diff": 0.3103,
+        "paired_bootstrap_95": [
+          0.1034,
+          0.5172
+        ],
+        "mcnemar_p": 0.0225,
+        "h2h_cand_wins": 38,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.6552,
+        "h2h_cand_wilson_95": [
+          0.5267,
+          0.7644
+        ],
+        "sweeps_2_0": 11,
+        "splits_1_1": 16,
+        "sweeps_0_2": 2,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 9,
+            "base_wins": 3,
+            "cand_win_rate": 0.6,
+            "base_win_rate": 0.2,
+            "win_rate_diff": 0.4,
+            "h2h_cand_wins": 21,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 13,
+            "base_wins": 10,
+            "cand_win_rate": 0.9286,
+            "base_win_rate": 0.7143,
+            "win_rate_diff": 0.2143,
+            "h2h_cand_wins": 17,
+            "h2h_total_games": 28
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 9,
+        "base_wins": 8,
+        "win_rate_diff": 0.05,
+        "paired_bootstrap_95": [
+          -0.1,
+          0.2
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 21,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.525,
+        "h2h_cand_wilson_95": [
+          0.375,
+          0.6706
+        ],
+        "sweeps_2_0": 2,
+        "splits_1_1": 17,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 3,
+            "base_wins": 2,
+            "cand_win_rate": 0.3,
+            "base_win_rate": 0.2,
+            "win_rate_diff": 0.1,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 6,
+            "base_wins": 6,
+            "cand_win_rate": 0.6,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 10,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 20,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 25,
+        "base_wins": 16,
+        "win_rate_diff": 0.3,
+        "paired_bootstrap_95": [
+          0.1333,
+          0.4667
+        ],
+        "mcnemar_p": 0.0117,
+        "h2h_cand_wins": 39,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.65,
+        "h2h_cand_wilson_95": [
+          0.5236,
+          0.7583
+        ],
+        "sweeps_2_0": 10,
+        "splits_1_1": 19,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 11,
+            "base_wins": 4,
+            "cand_win_rate": 0.7333,
+            "base_win_rate": 0.2667,
+            "win_rate_diff": 0.4667,
+            "h2h_cand_wins": 22,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 14,
+            "base_wins": 12,
+            "cand_win_rate": 0.9333,
+            "base_win_rate": 0.8,
+            "win_rate_diff": 0.1333,
+            "h2h_cand_wins": 17,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 28,
+        "base_wins": 13,
+        "win_rate_diff": 0.5,
+        "paired_bootstrap_95": [
+          0.3333,
+          0.6667
+        ],
+        "mcnemar_p": 0.0001,
+        "h2h_cand_wins": 45,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.75,
+        "h2h_cand_wilson_95": [
+          0.6277,
+          0.8422
+        ],
+        "sweeps_2_0": 15,
+        "splits_1_1": 15,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 3,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.2,
+            "win_rate_diff": 0.6667,
+            "h2h_cand_wins": 25,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 15,
+            "base_wins": 10,
+            "cand_win_rate": 1.0,
+            "base_win_rate": 0.6667,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 10,
+        "base_wins": 12,
+        "win_rate_diff": -0.1,
+        "paired_bootstrap_95": [
+          -0.35,
+          0.15
+        ],
+        "mcnemar_p": 0.7266,
+        "h2h_cand_wins": 18,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.45,
+        "h2h_cand_wilson_95": [
+          0.3071,
+          0.6017
+        ],
+        "sweeps_2_0": 3,
+        "splits_1_1": 12,
+        "sweeps_0_2": 5,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 5,
+            "base_wins": 4,
+            "cand_win_rate": 0.5,
+            "base_win_rate": 0.4,
+            "win_rate_diff": 0.1,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 5,
+            "base_wins": 8,
+            "cand_win_rate": 0.5,
+            "base_win_rate": 0.8,
+            "win_rate_diff": -0.3,
+            "h2h_cand_wins": 7,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 24,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 18,
+        "base_wins": 19,
+        "win_rate_diff": -0.0333,
+        "paired_bootstrap_95": [
+          -0.2333,
+          0.1667
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 29,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.4833,
+        "h2h_cand_wilson_95": [
+          0.3618,
+          0.6069
+        ],
+        "sweeps_2_0": 4,
+        "splits_1_1": 21,
+        "sweeps_0_2": 5,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 7,
+            "base_wins": 7,
+            "cand_win_rate": 0.4667,
+            "base_win_rate": 0.4667,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 15,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 11,
+            "base_wins": 12,
+            "cand_win_rate": 0.7333,
+            "base_win_rate": 0.8,
+            "win_rate_diff": -0.0667,
+            "h2h_cand_wins": 14,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 24,
+        "base_wins": 14,
+        "win_rate_diff": 0.3333,
+        "paired_bootstrap_95": [
+          0.1667,
+          0.5
+        ],
+        "mcnemar_p": 0.002,
+        "h2h_cand_wins": 40,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.6667,
+        "h2h_cand_wilson_95": [
+          0.5406,
+          0.7727
+        ],
+        "sweeps_2_0": 10,
+        "splits_1_1": 20,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 10,
+            "base_wins": 5,
+            "cand_win_rate": 0.6667,
+            "base_win_rate": 0.3333,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 14,
+            "base_wins": 9,
+            "cand_win_rate": 0.9333,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 16,
+        "base_wins": 10,
+        "win_rate_diff": 0.3,
+        "paired_bootstrap_95": [
+          0.05,
+          0.55
+        ],
+        "mcnemar_p": 0.0703,
+        "h2h_cand_wins": 26,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.65,
+        "h2h_cand_wilson_95": [
+          0.4951,
+          0.7787
+        ],
+        "sweeps_2_0": 7,
+        "splits_1_1": 12,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 6,
+            "base_wins": 4,
+            "cand_win_rate": 0.6,
+            "base_win_rate": 0.4,
+            "win_rate_diff": 0.2,
+            "h2h_cand_wins": 12,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 10,
+            "base_wins": 6,
+            "cand_win_rate": 1.0,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.4,
+            "h2h_cand_wins": 14,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 28,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 17,
+        "base_wins": 17,
+        "win_rate_diff": 0.0,
+        "paired_bootstrap_95": [
+          -0.2,
+          0.2
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 30,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.5,
+        "h2h_cand_wilson_95": [
+          0.3774,
+          0.6226
+        ],
+        "sweeps_2_0": 5,
+        "splits_1_1": 20,
+        "sweeps_0_2": 5,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 5,
+            "base_wins": 4,
+            "cand_win_rate": 0.3333,
+            "base_win_rate": 0.2667,
+            "win_rate_diff": 0.0667,
+            "h2h_cand_wins": 16,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 12,
+            "base_wins": 13,
+            "cand_win_rate": 0.8,
+            "base_win_rate": 0.8667,
+            "win_rate_diff": -0.0667,
+            "h2h_cand_wins": 14,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 24,
+        "base_wins": 13,
+        "win_rate_diff": 0.3667,
+        "paired_bootstrap_95": [
+          0.2,
+          0.5333
+        ],
+        "mcnemar_p": 0.001,
+        "h2h_cand_wins": 41,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.6833,
+        "h2h_cand_wilson_95": [
+          0.5577,
+          0.7869
+        ],
+        "sweeps_2_0": 11,
+        "splits_1_1": 19,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 10,
+            "base_wins": 2,
+            "cand_win_rate": 0.6667,
+            "base_win_rate": 0.1333,
+            "win_rate_diff": 0.5333,
+            "h2h_cand_wins": 23,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 14,
+            "base_wins": 11,
+            "cand_win_rate": 0.9333,
+            "base_win_rate": 0.7333,
+            "win_rate_diff": 0.2,
+            "h2h_cand_wins": 18,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 12,
+        "base_wins": 12,
+        "win_rate_diff": 0.0,
+        "paired_bootstrap_95": [
+          -0.2,
+          0.2
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 20,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.5,
+        "h2h_cand_wilson_95": [
+          0.352,
+          0.648
+        ],
+        "sweeps_2_0": 2,
+        "splits_1_1": 16,
+        "sweeps_0_2": 2,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 4,
+            "base_wins": 4,
+            "cand_win_rate": 0.4,
+            "base_win_rate": 0.4,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 10,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 8,
+            "base_wins": 8,
+            "cand_win_rate": 0.8,
+            "base_win_rate": 0.8,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 10,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 32,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 16,
+        "base_wins": 18,
+        "win_rate_diff": -0.069,
+        "paired_bootstrap_95": [
+          -0.2759,
+          0.1379
+        ],
+        "mcnemar_p": 0.7539,
+        "h2h_cand_wins": 27,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.4655,
+        "h2h_cand_wilson_95": [
+          0.3433,
+          0.592
+        ],
+        "sweeps_2_0": 4,
+        "splits_1_1": 19,
+        "sweeps_0_2": 6,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 6,
+            "base_wins": 7,
+            "cand_win_rate": 0.4286,
+            "base_win_rate": 0.5,
+            "win_rate_diff": -0.0714,
+            "h2h_cand_wins": 13,
+            "h2h_total_games": 28
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 10,
+            "base_wins": 11,
+            "cand_win_rate": 0.6667,
+            "base_win_rate": 0.7333,
+            "win_rate_diff": -0.0667,
+            "h2h_cand_wins": 14,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 24,
+        "base_wins": 16,
+        "win_rate_diff": 0.2759,
+        "paired_bootstrap_95": [
+          0.1034,
+          0.4483
+        ],
+        "mcnemar_p": 0.0215,
+        "h2h_cand_wins": 37,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.6379,
+        "h2h_cand_wilson_95": [
+          0.5093,
+          0.7495
+        ],
+        "sweeps_2_0": 9,
+        "splits_1_1": 19,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 11,
+            "base_wins": 5,
+            "cand_win_rate": 0.7857,
+            "base_win_rate": 0.3571,
+            "win_rate_diff": 0.4286,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 28
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 11,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.7333,
+            "win_rate_diff": 0.1333,
+            "h2h_cand_wins": 17,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 19,
+        "natural_legs": 39,
+        "total_legs": 40,
+        "cand_wins": 11,
+        "base_wins": 10,
+        "win_rate_diff": 0.0526,
+        "paired_bootstrap_95": [
+          -0.1053,
+          0.2105
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 20,
+        "h2h_total_games": 38,
+        "h2h_cand_win_rate": 0.5263,
+        "h2h_cand_wilson_95": [
+          0.3726,
+          0.6752
+        ],
+        "sweeps_2_0": 2,
+        "splits_1_1": 16,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 9,
+            "cand_wins": 3,
+            "base_wins": 3,
+            "cand_win_rate": 0.3333,
+            "base_win_rate": 0.3333,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 9,
+            "h2h_total_games": 18
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 8,
+            "base_wins": 7,
+            "cand_win_rate": 0.8,
+            "base_win_rate": 0.7,
+            "win_rate_diff": 0.1,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 36,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 25,
+        "base_wins": 13,
+        "win_rate_diff": 0.4,
+        "paired_bootstrap_95": [
+          0.2333,
+          0.5667
+        ],
+        "mcnemar_p": 0.0005,
+        "h2h_cand_wins": 42,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.7,
+        "h2h_cand_wilson_95": [
+          0.5749,
+          0.801
+        ],
+        "sweeps_2_0": 12,
+        "splits_1_1": 18,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 12,
+            "base_wins": 7,
+            "cand_win_rate": 0.8,
+            "base_win_rate": 0.4667,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 6,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.4,
+            "win_rate_diff": 0.4667,
+            "h2h_cand_wins": 22,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 27,
+        "base_wins": 12,
+        "win_rate_diff": 0.5,
+        "paired_bootstrap_95": [
+          0.3,
+          0.7
+        ],
+        "mcnemar_p": 0.0003,
+        "h2h_cand_wins": 45,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.75,
+        "h2h_cand_wilson_95": [
+          0.6277,
+          0.8422
+        ],
+        "sweeps_2_0": 16,
+        "splits_1_1": 13,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 5,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.3333,
+            "win_rate_diff": 0.5333,
+            "h2h_cand_wins": 23,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 14,
+            "base_wins": 7,
+            "cand_win_rate": 0.9333,
+            "base_win_rate": 0.4667,
+            "win_rate_diff": 0.4667,
+            "h2h_cand_wins": 22,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 9,
+        "base_wins": 13,
+        "win_rate_diff": -0.2,
+        "paired_bootstrap_95": [
+          -0.45,
+          0.0
+        ],
+        "mcnemar_p": 0.2188,
+        "h2h_cand_wins": 16,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.4,
+        "h2h_cand_wilson_95": [
+          0.2635,
+          0.554
+        ],
+        "sweeps_2_0": 1,
+        "splits_1_1": 14,
+        "sweeps_0_2": 5,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 4,
+            "base_wins": 6,
+            "cand_win_rate": 0.4,
+            "base_win_rate": 0.6,
+            "win_rate_diff": -0.2,
+            "h2h_cand_wins": 8,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 5,
+            "base_wins": 7,
+            "cand_win_rate": 0.5,
+            "base_win_rate": 0.7,
+            "win_rate_diff": -0.2,
+            "h2h_cand_wins": 8,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 40,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 27,
+        "natural_legs": 57,
+        "total_legs": 60,
+        "cand_wins": 17,
+        "base_wins": 15,
+        "win_rate_diff": 0.0741,
+        "paired_bootstrap_95": [
+          -0.1111,
+          0.2593
+        ],
+        "mcnemar_p": 0.7266,
+        "h2h_cand_wins": 29,
+        "h2h_total_games": 54,
+        "h2h_cand_win_rate": 0.537,
+        "h2h_cand_wilson_95": [
+          0.4061,
+          0.6631
+        ],
+        "sweeps_2_0": 5,
+        "splits_1_1": 19,
+        "sweeps_0_2": 3,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 12,
+            "cand_wins": 5,
+            "base_wins": 6,
+            "cand_win_rate": 0.4167,
+            "base_win_rate": 0.5,
+            "win_rate_diff": -0.0833,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 24
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 12,
+            "base_wins": 9,
+            "cand_win_rate": 0.8,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.2,
+            "h2h_cand_wins": 18,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 24,
+        "base_wins": 13,
+        "win_rate_diff": 0.3667,
+        "paired_bootstrap_95": [
+          0.1667,
+          0.5667
+        ],
+        "mcnemar_p": 0.0034,
+        "h2h_cand_wins": 41,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.6833,
+        "h2h_cand_wilson_95": [
+          0.5577,
+          0.7869
+        ],
+        "sweeps_2_0": 12,
+        "splits_1_1": 17,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 11,
+            "base_wins": 6,
+            "cand_win_rate": 0.7333,
+            "base_win_rate": 0.4,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 7,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.4667,
+            "win_rate_diff": 0.4,
+            "h2h_cand_wins": 21,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 19,
+        "natural_legs": 38,
+        "total_legs": 40,
+        "cand_wins": 10,
+        "base_wins": 12,
+        "win_rate_diff": -0.1053,
+        "paired_bootstrap_95": [
+          -0.3158,
+          0.1053
+        ],
+        "mcnemar_p": 0.6875,
+        "h2h_cand_wins": 17,
+        "h2h_total_games": 38,
+        "h2h_cand_win_rate": 0.4474,
+        "h2h_cand_wilson_95": [
+          0.3015,
+          0.6029
+        ],
+        "sweeps_2_0": 2,
+        "splits_1_1": 13,
+        "sweeps_0_2": 4,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 9,
+            "cand_wins": 5,
+            "base_wins": 4,
+            "cand_win_rate": 0.5556,
+            "base_win_rate": 0.4444,
+            "win_rate_diff": 0.1111,
+            "h2h_cand_wins": 10,
+            "h2h_total_games": 18
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 5,
+            "base_wins": 8,
+            "cand_win_rate": 0.5,
+            "base_win_rate": 0.8,
+            "win_rate_diff": -0.3,
+            "h2h_cand_wins": 7,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 44,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 20,
+        "base_wins": 13,
+        "win_rate_diff": 0.2333,
+        "paired_bootstrap_95": [
+          0.0333,
+          0.4333
+        ],
+        "mcnemar_p": 0.0923,
+        "h2h_cand_wins": 37,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.6167,
+        "h2h_cand_wilson_95": [
+          0.4902,
+          0.7291
+        ],
+        "sweeps_2_0": 10,
+        "splits_1_1": 17,
+        "sweeps_0_2": 3,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 9,
+            "base_wins": 4,
+            "cand_win_rate": 0.6,
+            "base_win_rate": 0.2667,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 11,
+            "base_wins": 9,
+            "cand_win_rate": 0.7333,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.1333,
+            "h2h_cand_wins": 17,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 25,
+        "base_wins": 12,
+        "win_rate_diff": 0.4333,
+        "paired_bootstrap_95": [
+          0.2667,
+          0.6
+        ],
+        "mcnemar_p": 0.0002,
+        "h2h_cand_wins": 43,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.7167,
+        "h2h_cand_wilson_95": [
+          0.5923,
+          0.8149
+        ],
+        "sweeps_2_0": 13,
+        "splits_1_1": 17,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 12,
+            "base_wins": 5,
+            "cand_win_rate": 0.8,
+            "base_win_rate": 0.3333,
+            "win_rate_diff": 0.4667,
+            "h2h_cand_wins": 22,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 7,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.4667,
+            "win_rate_diff": 0.4,
+            "h2h_cand_wins": 21,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 13,
+        "base_wins": 12,
+        "win_rate_diff": 0.05,
+        "paired_bootstrap_95": [
+          -0.15,
+          0.25
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 21,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.525,
+        "h2h_cand_wilson_95": [
+          0.375,
+          0.6706
+        ],
+        "sweeps_2_0": 3,
+        "splits_1_1": 15,
+        "sweeps_0_2": 2,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 6,
+            "base_wins": 5,
+            "cand_win_rate": 0.6,
+            "base_win_rate": 0.5,
+            "win_rate_diff": 0.1,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 7,
+            "base_wins": 7,
+            "cand_win_rate": 0.7,
+            "base_win_rate": 0.7,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 10,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 48,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 12,
+        "base_wins": 14,
+        "win_rate_diff": -0.069,
+        "paired_bootstrap_95": [
+          -0.2414,
+          0.1034
+        ],
+        "mcnemar_p": 0.7266,
+        "h2h_cand_wins": 27,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.4655,
+        "h2h_cand_wilson_95": [
+          0.3433,
+          0.592
+        ],
+        "sweeps_2_0": 3,
+        "splits_1_1": 21,
+        "sweeps_0_2": 5,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 4,
+            "base_wins": 3,
+            "cand_win_rate": 0.2857,
+            "base_win_rate": 0.2143,
+            "win_rate_diff": 0.0714,
+            "h2h_cand_wins": 15,
+            "h2h_total_games": 28
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 8,
+            "base_wins": 11,
+            "cand_win_rate": 0.5333,
+            "base_win_rate": 0.7333,
+            "win_rate_diff": -0.2,
+            "h2h_cand_wins": 12,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 20,
+        "base_wins": 11,
+        "win_rate_diff": 0.3103,
+        "paired_bootstrap_95": [
+          0.1379,
+          0.4828
+        ],
+        "mcnemar_p": 0.0039,
+        "h2h_cand_wins": 38,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.6552,
+        "h2h_cand_wilson_95": [
+          0.5267,
+          0.7644
+        ],
+        "sweeps_2_0": 9,
+        "splits_1_1": 20,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 7,
+            "base_wins": 3,
+            "cand_win_rate": 0.5,
+            "base_win_rate": 0.2143,
+            "win_rate_diff": 0.2857,
+            "h2h_cand_wins": 18,
+            "h2h_total_games": 28
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 8,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.5333,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 19,
+        "natural_legs": 39,
+        "total_legs": 40,
+        "cand_wins": 8,
+        "base_wins": 14,
+        "win_rate_diff": -0.3158,
+        "paired_bootstrap_95": [
+          -0.5263,
+          -0.0526
+        ],
+        "mcnemar_p": 0.0703,
+        "h2h_cand_wins": 13,
+        "h2h_total_games": 38,
+        "h2h_cand_win_rate": 0.3421,
+        "h2h_cand_wilson_95": [
+          0.2121,
+          0.5011
+        ],
+        "sweeps_2_0": 1,
+        "splits_1_1": 11,
+        "sweeps_0_2": 7,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 9,
+            "cand_wins": 1,
+            "base_wins": 5,
+            "cand_win_rate": 0.1111,
+            "base_win_rate": 0.5556,
+            "win_rate_diff": -0.4444,
+            "h2h_cand_wins": 5,
+            "h2h_total_games": 18
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 7,
+            "base_wins": 9,
+            "cand_win_rate": 0.7,
+            "base_win_rate": 0.9,
+            "win_rate_diff": -0.2,
+            "h2h_cand_wins": 8,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 52,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 27,
+        "natural_legs": 57,
+        "total_legs": 60,
+        "cand_wins": 22,
+        "base_wins": 15,
+        "win_rate_diff": 0.2593,
+        "paired_bootstrap_95": [
+          0.037,
+          0.4815
+        ],
+        "mcnemar_p": 0.0923,
+        "h2h_cand_wins": 34,
+        "h2h_total_games": 54,
+        "h2h_cand_win_rate": 0.6296,
+        "h2h_cand_wilson_95": [
+          0.4963,
+          0.7458
+        ],
+        "sweeps_2_0": 10,
+        "splits_1_1": 14,
+        "sweeps_0_2": 3,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 12,
+            "cand_wins": 11,
+            "base_wins": 4,
+            "cand_win_rate": 0.9167,
+            "base_win_rate": 0.3333,
+            "win_rate_diff": 0.5833,
+            "h2h_cand_wins": 19,
+            "h2h_total_games": 24
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 11,
+            "base_wins": 11,
+            "cand_win_rate": 0.7333,
+            "base_win_rate": 0.7333,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 15,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 26,
+        "base_wins": 17,
+        "win_rate_diff": 0.3,
+        "paired_bootstrap_95": [
+          0.1,
+          0.5
+        ],
+        "mcnemar_p": 0.0225,
+        "h2h_cand_wins": 39,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.65,
+        "h2h_cand_wilson_95": [
+          0.5236,
+          0.7583
+        ],
+        "sweeps_2_0": 11,
+        "splits_1_1": 17,
+        "sweeps_0_2": 2,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 9,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.2667,
+            "h2h_cand_wins": 19,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 8,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.5333,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 14,
+        "base_wins": 11,
+        "win_rate_diff": 0.15,
+        "paired_bootstrap_95": [
+          0.0,
+          0.3012
+        ],
+        "mcnemar_p": 0.25,
+        "h2h_cand_wins": 23,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.575,
+        "h2h_cand_wilson_95": [
+          0.422,
+          0.7149
+        ],
+        "sweeps_2_0": 3,
+        "splits_1_1": 17,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 7,
+            "base_wins": 6,
+            "cand_win_rate": 0.7,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.1,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 7,
+            "base_wins": 5,
+            "cand_win_rate": 0.7,
+            "base_win_rate": 0.5,
+            "win_rate_diff": 0.2,
+            "h2h_cand_wins": 12,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 56,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 23,
+        "base_wins": 17,
+        "win_rate_diff": 0.2,
+        "paired_bootstrap_95": [
+          0.0333,
+          0.3667
+        ],
+        "mcnemar_p": 0.0703,
+        "h2h_cand_wins": 36,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.6,
+        "h2h_cand_wilson_95": [
+          0.4737,
+          0.7143
+        ],
+        "sweeps_2_0": 7,
+        "splits_1_1": 22,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 10,
+            "base_wins": 6,
+            "cand_win_rate": 0.6667,
+            "base_win_rate": 0.4,
+            "win_rate_diff": 0.2667,
+            "h2h_cand_wins": 19,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 11,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.7333,
+            "win_rate_diff": 0.1333,
+            "h2h_cand_wins": 17,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 25,
+        "base_wins": 14,
+        "win_rate_diff": 0.3793,
+        "paired_bootstrap_95": [
+          0.2069,
+          0.5517
+        ],
+        "mcnemar_p": 0.001,
+        "h2h_cand_wins": 40,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.6897,
+        "h2h_cand_wilson_95": [
+          0.562,
+          0.7938
+        ],
+        "sweeps_2_0": 11,
+        "splits_1_1": 18,
+        "sweeps_0_2": 0,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 11,
+            "base_wins": 3,
+            "cand_win_rate": 0.7857,
+            "base_win_rate": 0.2143,
+            "win_rate_diff": 0.5714,
+            "h2h_cand_wins": 22,
+            "h2h_total_games": 28
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 14,
+            "base_wins": 11,
+            "cand_win_rate": 0.9333,
+            "base_win_rate": 0.7333,
+            "win_rate_diff": 0.2,
+            "h2h_cand_wins": 18,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 11,
+        "base_wins": 10,
+        "win_rate_diff": 0.05,
+        "paired_bootstrap_95": [
+          -0.25,
+          0.35
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 21,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.525,
+        "h2h_cand_wilson_95": [
+          0.375,
+          0.6706
+        ],
+        "sweeps_2_0": 5,
+        "splits_1_1": 11,
+        "sweeps_0_2": 4,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 4,
+            "base_wins": 3,
+            "cand_win_rate": 0.4,
+            "base_win_rate": 0.3,
+            "win_rate_diff": 0.1,
+            "h2h_cand_wins": 11,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 7,
+            "base_wins": 7,
+            "cand_win_rate": 0.7,
+            "base_win_rate": 0.7,
+            "win_rate_diff": 0.0,
+            "h2h_cand_wins": 10,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    },
+    {
+      "iter": 60,
+      "searchless_0sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 29,
+        "natural_legs": 59,
+        "total_legs": 60,
+        "cand_wins": 19,
+        "base_wins": 15,
+        "win_rate_diff": 0.1379,
+        "paired_bootstrap_95": [
+          0.0,
+          0.3103
+        ],
+        "mcnemar_p": 0.2188,
+        "h2h_cand_wins": 33,
+        "h2h_total_games": 58,
+        "h2h_cand_win_rate": 0.569,
+        "h2h_cand_wilson_95": [
+          0.4412,
+          0.6882
+        ],
+        "sweeps_2_0": 5,
+        "splits_1_1": 23,
+        "sweeps_0_2": 1,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 14,
+            "cand_wins": 9,
+            "base_wins": 6,
+            "cand_win_rate": 0.6429,
+            "base_win_rate": 0.4286,
+            "win_rate_diff": 0.2143,
+            "h2h_cand_wins": 17,
+            "h2h_total_games": 28
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 10,
+            "base_wins": 9,
+            "cand_win_rate": 0.6667,
+            "base_win_rate": 0.6,
+            "win_rate_diff": 0.0667,
+            "h2h_cand_wins": 16,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "mcts_160sim": {
+        "planned_pairs": 30,
+        "complete_pairs": 30,
+        "natural_legs": 60,
+        "total_legs": 60,
+        "cand_wins": 24,
+        "base_wins": 15,
+        "win_rate_diff": 0.3,
+        "paired_bootstrap_95": [
+          0.1,
+          0.5
+        ],
+        "mcnemar_p": 0.0225,
+        "h2h_cand_wins": 39,
+        "h2h_total_games": 60,
+        "h2h_cand_win_rate": 0.65,
+        "h2h_cand_wilson_95": [
+          0.5236,
+          0.7583
+        ],
+        "sweeps_2_0": 11,
+        "splits_1_1": 17,
+        "sweeps_0_2": 2,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 11,
+            "base_wins": 7,
+            "cand_win_rate": 0.7333,
+            "base_win_rate": 0.4667,
+            "win_rate_diff": 0.2667,
+            "h2h_cand_wins": 19,
+            "h2h_total_games": 30
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 15,
+            "complete_pairs": 15,
+            "cand_wins": 13,
+            "base_wins": 8,
+            "cand_win_rate": 0.8667,
+            "base_win_rate": 0.5333,
+            "win_rate_diff": 0.3333,
+            "h2h_cand_wins": 20,
+            "h2h_total_games": 30
+          }
+        }
+      },
+      "vs_champion_64sim": {
+        "planned_pairs": 20,
+        "complete_pairs": 20,
+        "natural_legs": 40,
+        "total_legs": 40,
+        "cand_wins": 9,
+        "base_wins": 9,
+        "win_rate_diff": 0.0,
+        "paired_bootstrap_95": [
+          -0.25,
+          0.2
+        ],
+        "mcnemar_p": 1.0,
+        "h2h_cand_wins": 20,
+        "h2h_total_games": 40,
+        "h2h_cand_win_rate": 0.5,
+        "h2h_cand_wilson_95": [
+          0.352,
+          0.648
+        ],
+        "sweeps_2_0": 3,
+        "splits_1_1": 14,
+        "sweeps_0_2": 3,
+        "per_deck": {
+          "GruulVehicles": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 2,
+            "base_wins": 4,
+            "cand_win_rate": 0.2,
+            "base_win_rate": 0.4,
+            "win_rate_diff": -0.2,
+            "h2h_cand_wins": 8,
+            "h2h_total_games": 20
+          },
+          "SelesnyaAngels": {
+            "planned_pairs": 10,
+            "complete_pairs": 10,
+            "cand_wins": 7,
+            "base_wins": 5,
+            "cand_win_rate": 0.7,
+            "base_win_rate": 0.5,
+            "win_rate_diff": 0.2,
+            "h2h_cand_wins": 12,
+            "h2h_total_games": 20
+          }
+        }
+      }
+    }
+  ]
+}

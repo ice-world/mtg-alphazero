@@ -26,6 +26,17 @@ Third-Party & Upstream Attributions
    Used for neural network training, numerical parity verification, and
    high-throughput C++ inference inside the Forge JVM.
 
+4. phase.rs (phase-rs/phase)
+   Upstream: https://github.com/phase-rs/phase
+   Native Rust Magic: The Gathering rules engine and playable UI used
+   by our `rust/phase_az` bridge for high-throughput Pioneer self-play,
+   GPU-accelerated ONNX MCTS, Reanalyze, and interactive browser play.
+
+5. BAAI/bge-small-en-v1.5
+   License: MIT
+   Used offline to generate the 32-dim INT8 dense Oracle-text lookup
+   table (`oracle_text_dense32_int8.bin`).
+
 ========================================================================
 Wizards of the Coast Fan Content Policy Notice
 ========================================================================

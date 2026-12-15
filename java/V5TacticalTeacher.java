@@ -189,16 +189,29 @@ public final class V5TacticalTeacher {
 
         boolean hasMiracleEnabler = false;
         boolean hasGyEngine = false;
+        boolean isConstructed = !EdhFeatures.commanderDamageEnabled(p.getGame());
         for (Card bf : p.getCardsIn(ZoneType.Battlefield)) {
             String o = bf.getOracleText();
             if (o == null) continue;
             String low = o.toLowerCase(Locale.ROOT);
             if (low.contains("miracle")) hasMiracleEnabler = true;
-            if (low.contains("graveyard") || low.contains("venture") || low.contains("escape")) hasGyEngine = true;
+            if (low.contains("graveyard") || low.contains("venture") || low.contains("escape")
+                || low.contains("delve") || low.contains("surveil") || low.contains("food")) {
+                hasGyEngine = true;
+            }
         }
         for (Card hc : p.getCardsIn(ZoneType.Hand)) {
             String o = hc.getOracleText();
-            if (o != null && o.toLowerCase(Locale.ROOT).contains("from a graveyard") || (o != null && o.toLowerCase(Locale.ROOT).contains("from your graveyard"))) {
+            if (o == null) continue;
+            String low = o.toLowerCase(Locale.ROOT);
+            if (low.contains("from a graveyard") || low.contains("from your graveyard")
+                || low.contains("delve") || low.contains("greasefang") || low.contains("reanimate")) {
+                hasGyEngine = true;
+                break;
+            }
+        }
+        for (Card gyc : p.getCardsIn(ZoneType.Graveyard)) {
+            if (isGraveyardPayoffCard(gyc)) {
                 hasGyEngine = true;
                 break;
             }
@@ -223,14 +236,22 @@ public final class V5TacticalTeacher {
                 }
                 continue;
             }
-            // In Surveil with a graveyard/reanimator engine (e.g. Sefris / Reanimate / Breach), bin high-CMC fatties or Flashback/Escape spells!
-            if (isSurveil && hasGyEngine) {
-                String o = c.getOracleText() != null ? c.getOracleText().toLowerCase(Locale.ROOT) : "";
-                boolean gyValue = o.contains("flashback") || o.contains("escape") || o.contains("encore")
-                    || (c.isCreature() && c.getCMC() >= Math.max(5, availMana + 2));
-                if (gyValue) {
+            // In Surveil, always bin cards that actively want to be in the graveyard (Arclight Phoenix, Parhelion II,
+            // Cauldron Familiar, Flashback/Escape/Unearth/Disturb/Dredge, or reanimator fatties when GY engine is active)
+            if (isSurveil) {
+                if (isGraveyardPayoffCard(c)) {
                     toBottomOrGy.add(c);
                     continue;
+                }
+                if (hasGyEngine) {
+                    String o = c.getOracleText() != null ? c.getOracleText().toLowerCase(Locale.ROOT) : "";
+                    boolean gyValue = o.contains("flashback") || o.contains("escape") || o.contains("encore")
+                        || o.contains("unearth") || o.contains("disturb")
+                        || ((c.isCreature() || c.getType().hasSubtype("Vehicle")) && c.getCMC() >= Math.max(isConstructed ? 4 : 5, availMana + 2));
+                    if (gyValue) {
+                        toBottomOrGy.add(c);
+                        continue;
+                    }
                 }
             }
             int score = EdhFeatures.tutorPriorityScore(p, c, availMana);
@@ -246,6 +267,23 @@ public final class V5TacticalTeacher {
         rankedTop.sort((a, b) -> Double.compare(topPriority.getOrDefault(b.getId(), 0.0), topPriority.getOrDefault(a.getId(), 0.0)));
         toTop.addAll(rankedTop);
         return ImmutablePair.of(toTop, toBottomOrGy);
+    }
+
+    /** V9: Detect Pioneer/EDH cards that generate value specifically when placed into the graveyard. */
+    private static boolean isGraveyardPayoffCard(Card c) {
+        if (c == null) return false;
+        String name = c.getName();
+        if ("Arclight Phoenix".equals(name) || "Parhelion II".equals(name)
+            || "Cauldron Familiar".equals(name) || "Skysovereign, Consul Flagship".equals(name)) {
+            return true;
+        }
+        String o = c.getOracleText();
+        if (o == null || o.isEmpty()) return false;
+        String low = o.toLowerCase(Locale.ROOT);
+        return low.contains("return " + (name != null ? name.toLowerCase(Locale.ROOT) : "") + " from your graveyard")
+            || low.contains("return this card from your graveyard")
+            || low.contains("flashback") || low.contains("escape") || low.contains("unearth")
+            || low.contains("dredge") || low.contains("disturb");
     }
 
     /** 3. Tactical Multi-Mode / Spree / Repeatable Modal Teacher. */
@@ -303,16 +341,18 @@ public final class V5TacticalTeacher {
         return chosen;
     }
 
-    /** 4a. Tactical Opening-Hand Mulligan Teacher (fast-mana & EDH curve aware!). */
+    /** 4a. Tactical Opening-Hand Mulligan Teacher (format-aware: 1v1 Constructed London vs 4P EDH free-first). */
     public static boolean mulliganKeep(Player p, CardCollectionView hand, int cardsToReturn) {
         if (p == null || hand == null || hand.isEmpty()) return true;
         int effectiveSize = Math.max(1, hand.size() - Math.max(0, cardsToReturn));
         if (effectiveSize <= 4) return true; // Never mulligan below 4
 
+        boolean isCommander = EdhFeatures.commanderDamageEnabled(p.getGame());
         int lands = 0;
-        int fastMana = 0; // 0-2 CMC rocks, dorks, rituals (Sol Ring, Chrome Mox, Llanowar Elves, Dark Ritual)
+        int fastMana = 0; // 0-2 CMC rocks, dorks, rituals (Sol Ring, Llanowar Elves, Elvish Mystic)
+        int oneDrops = 0; // 1 CMC spells/creatures (crucial for 1v1 Pioneer aggro/tempo)
         int earlyActions = 0; // <= 3 CMC spells/tutors/draw
-        int freeInteraction = 0;
+        int twoOrLessActions = 0;
         for (Card c : hand) {
             if (c.isLand()) {
                 lands++;
@@ -321,15 +361,37 @@ public final class V5TacticalTeacher {
             int cmc = Math.max(0, c.getCMC());
             boolean isMana = !c.getManaAbilities().isEmpty();
             String o = c.getOracleText() != null ? c.getOracleText().toLowerCase(Locale.ROOT) : "";
-            if (!isMana && cmc <= 2 && (o.contains("add {") || o.contains("search your library for a") && o.contains("land"))) {
+            if (!isMana && cmc <= 2 && (o.contains("add {") || (o.contains("search your library for a") && o.contains("land")))) {
                 isMana = true;
             }
             if (isMana && cmc <= 2) fastMana++;
+            if (cmc <= 1) oneDrops++;
+            if (cmc <= 2) twoOrLessActions++;
             if (cmc <= 3) earlyActions++;
-            if (cmc == 0 || o.contains("without paying its mana cost") || o.contains("rather than pay this spell")) {
-                freeInteraction++;
-            }
         }
+
+        if (!isCommander) {
+            // 1v1 Constructed (Pioneer / Standard / Modern): NO free 1st mulligan!
+            // Keep solid 2-4 land hands with action, plus aggressive 1-land + 1-drop/elf hands.
+            if (lands == 0) return false;
+            if (lands >= 6 && effectiveSize >= 6) return false;
+            if (effectiveSize >= 7) {
+                if (lands >= 2 && lands <= 4 && (earlyActions >= 1 || fastMana >= 1)) return true;
+                if (lands == 5 && earlyActions >= 2) return true;
+                if (lands == 1 && ((fastMana >= 1 && earlyActions >= 2) || (oneDrops >= 2 && twoOrLessActions >= 3))) {
+                    return true;
+                }
+                return false;
+            }
+            if (effectiveSize == 6) {
+                if (lands >= 2 && lands <= 4) return true;
+                if (lands == 1 && (fastMana >= 1 || oneDrops >= 2)) return true;
+                if (lands == 5 && earlyActions >= 1) return true;
+                return false;
+            }
+            return lands >= 1 && lands <= 4;
+        }
+
         int manaSources = lands + fastMana;
         if (lands == 0 && fastMana < 2) return false;
         if (lands >= 6 && effectiveSize >= 6) return false;

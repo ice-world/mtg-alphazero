@@ -1,4 +1,10 @@
-"""Shared state, per-opponent, and action feature definitions aligned with EdhFeatures.java."""
+"""Shared state, per-opponent, and action feature definitions aligned with EdhFeatures.java & rust/phase_az/src/features.rs.
+
+V10.1 Full Objective Observability (same tensor dimensions: GLOBAL=52, OPP=30, ENTITY=82, DECK=56, ACTION=62):
+- Strictly zero hidden-information leakage: `WaitingFor` revealed prompt/library cards enter `entities[]`
+  ONLY when the acting decision-maker equals `perspective` (marked with `e[19]=1.0`, `e[23]=1.0`).
+- Pure objective rules-AST/keyword signals ONLY (zero subjective heuristics, zero hardcoded card-name checks).
+"""
 
 from __future__ import annotations
 
@@ -99,12 +105,12 @@ ACTION_FEATURES: tuple[str, ...] = (
     "sac_is_token_or_dying_blocker",
     "is_board_wipe_or_mass_effect",
     "is_counterspell",
-    "land_enters_tapped_conditional",
+    "land_enters_tapped_conditional",  # V10.1 (phase_az): deterministic non-zero candidate tie-breaker for fallback/collisions
     "target_owner_is_threat_leader",
-    "avoidable_delegate",
+    "avoidable_delegate",  # V10.1 (phase_az): `action_is_instant_speed` (1.0 for Instant/Flash/instant-speed abilities & special actions)
     # Indices 40..43: V4 extensions (combat: tactical plan/lethal; priority: stack high-threat / targets-self-or-wipe)
     "target_is_graveyard_or_exile",
-    "x_cost_norm",
+    "x_cost_norm",  # V10.1 (phase_az): also carries planeswalker loyalty delta norm `delta / 5.0` on ActivateAbility
     "is_tactical_combat_plan",
     "combat_kills_or_lethal_bonus",
 )
@@ -187,13 +193,18 @@ V5_GLOBAL_FEATURES: tuple[str, ...] = GLOBAL_FEATURES + (
     "own_is_monarch",
     "own_poison_norm",
     "turn_spells_cast_norm",
-    "own_approach_cast_before",
+    "own_approach_cast_before",  # V10.1 (phase_az): `phase_is_end_step` (1.0 iff Phase::End)
     # 36..39: True mana availability / floating mana / free-counter readiness / Room unlocked doors
     "own_true_avail_mana_norm",
     "own_floating_mana_norm",
     "own_free_counter_ready",
     "own_unlocked_rooms_norm",
     # 40..43: Known top-of-library count & Autoregressive pointer step context
+    # V10.1 (phase_az) populates these four previously-zero slots with pure objective state signals:
+    #   40: `phase_is_upkeep_or_draw` (1.0 iff Phase::Untap | Phase::Upkeep | Phase::Draw)
+    #   41: `waiting_prompt_polarity` (+1.0 acquire/keep/cast, -1.0 discard/exile/sac/bottom, +0.5 filter/reorder/split, 0.0 else)
+    #   42: `own_gy_instant_sorcery_ratio` (fraction of instants+sorceries in own public graveyard)
+    #   43: `own_gy_castable_or_return_norm` (`min(count, 4) / 4.0` for GY-active keywords or GY-zone AST abilities/triggers/statics)
     "own_known_top_cards_norm",
     "ar_step_norm",
     "ar_remaining_slots_norm",
@@ -217,8 +228,10 @@ V5_ENTITY_FEATURES: tuple[str, ...] = (
     "ent_is_battle_or_room",
     "ent_defense_or_unlocked_norm",
     "ent_is_selected_in_ar",
-    "ent_is_known_top_lib",
+    "ent_is_known_top_lib",  # V10.1 (phase_az): 1.0 for legally revealed WaitingFor prompt/library cards (paired with e[19]=1.0)
     # 24..39: original 16 Forge live rule-AST ability channels
+    #   V10.1 (phase_az): e[36] also marks GY-active keywords/GY-zone AST triggers/abilities;
+    #                     e[39] also marks Instant / Flash / Haste speed cards.
     *ENTITY_FEATURES[20:36],
     # 40..47: 8 new V5 Forge rule-AST mechanic channels
     "ast_cost_reduction_or_alt_free",
@@ -243,7 +256,7 @@ V5_ACTION_FEATURES: tuple[str, ...] = ACTION_FEATURES + (
     "is_battle_attack",
     "is_hold_priority_own_stack",
     "pointer_is_stop_or_confirm",
-    "pointer_step_norm",
+    "pointer_step_norm",  # V10.1 (phase_az): normalized option/ability/face/door/branch/color/seat index disambiguator
     "extra_cost_exile_hand",
     "extra_cost_discard_or_gy",
     "extra_cost_life_norm",
@@ -307,4 +320,179 @@ assert V8_OPP_DIM == 26
 assert V7_BELIEF_DIM == 3
 assert V8_BELIEF_DIM == 6
 
+# ---- V9 Schema: Own-Deck Self-Awareness ([SELF_DECK] 56d) + Dual-Layer Opp Belief + Revealed Hand + Combat & Hold-Up ----
+# All inference inputs remain 100% player-visible (zero opponent hidden-hand or unknown library order leakage).
+#
+# V10.1 Full Objective Observability notes for `V9_GLOBAL_FEATURES` (52d, `rust/phase_az/src/features.rs`):
+#   - 35 (`own_approach_cast_before`): `phase_is_end_step` (1.0 iff `Phase::End`)
+#   - 40 (`own_known_top_cards_norm`): `phase_is_upkeep_or_draw` (1.0 iff `Phase::Untap | Phase::Upkeep | Phase::Draw`)
+#   - 41 (`ar_step_norm`):             `waiting_prompt_polarity` (+1.0 acquire/keep/cast, -1.0 discard/exile/sac/bottom, +0.5 filter/reorder/split, 0.0 else)
+#   - 42 (`ar_remaining_slots_norm`):  `own_gy_instant_sorcery_ratio` (instant+sorcery fraction in own public graveyard)
+#   - 43 (`ar_budget_remaining_norm`): `own_gy_castable_or_return_norm` (`min(count, 4) / 4.0` via pure AST/keyword checks)
+#   - 48 (`own_gy_has_reanimate_payoff`): purified objective rules check (`own_gy_castable_or_return > 0` OR any GY creature/vehicle with `cmc >= 5`; zero hardcoded card names)
 
+V9_GLOBAL_EXTRA_FEATURES: tuple[str, ...] = (
+    "is_on_the_play",
+    "mulligans_taken_self",
+    "instants_sorceries_cast_this_turn",
+    "own_gy_creature_vehicle_ratio",
+    "own_gy_has_reanimate_payoff",  # V10.1: pure rules-AST/keyword GY-active or CMC>=5 creature/vehicle (zero card-name checks)
+    "self_missed_land_drop",
+    "crackback_survival_ratio",
+    "num_players_norm",
+)
+V9_GLOBAL_FEATURES: tuple[str, ...] = V5_GLOBAL_FEATURES + V9_GLOBAL_EXTRA_FEATURES
+
+V9_OPP_EXTRA_FEATURES: tuple[str, ...] = (
+    "opp_missed_land_drop",
+    "opp_cards_drawn_this_turn",
+    "opp_cast_on_my_turn_recently",
+    "opp_mulligans_taken",
+)
+V9_OPP_FEATURES: tuple[str, ...] = V8_OPP_FEATURES + V9_OPP_EXTRA_FEATURES
+
+V9_ENTITY_EXTRA_FEATURES: tuple[str, ...] = (
+    "ent_is_opp_revealed_hand",
+    "ent_is_sac_or_death_value",  # V10.1: pure rules-AST/keyword token/death-keyword/GY-active/LTB-trigger check (zero card-name checks)
+)
+V9_ENTITY_FEATURES: tuple[str, ...] = V5_ENTITY_FEATURES + V9_ENTITY_EXTRA_FEATURES
+
+# Order-invariant remaining-library profile (registered_deck - public/own visible zones; NEVER reads library order!).
+# Shared identically by [SELF_DECK] input token AND [OPP_DECK_BELIEF] neural prediction head.
+V9_DECK_STRUCT_FEATURES: tuple[str, ...] = (
+    "rem_cards_norm",
+    "rem_land_ratio",
+    "rem_color_w",
+    "rem_color_u",
+    "rem_color_b",
+    "rem_color_r",
+    "rem_color_g",
+    "rem_avg_cmc_norm",
+    "rem_low_cmc_ratio",
+    "rem_creature_ratio",
+    "rem_instant_sorcery_ratio",
+    "rem_enchantment_aura_ratio",
+    "rem_artifact_vehicle_ratio",
+    "rem_planeswalker_ratio",
+    "rem_ramp_mana_density",
+    "rem_draw_filter_density",
+    "rem_spot_removal_density",
+    "rem_board_wipe_density",
+    "rem_counterspell_density",
+    "rem_discard_disrupt_density",
+    "rem_burn_reach_density",
+    "rem_tutor_dig_density",
+    "rem_gy_synergy_density",
+    "rem_topend_finisher_density",
+)
+V9_DECK_STRUCT_DIM = len(V9_DECK_STRUCT_FEATURES)
+V9_DECK_SEM_DIM = V5_TEXT_EMB_DIM
+V9_DECK_FEATURES: tuple[str, ...] = V9_DECK_STRUCT_FEATURES + tuple(
+    f"rem_oracle_sem_{i}" for i in range(V9_DECK_SEM_DIM)
+)
+
+# V10.1 Full Objective Observability notes for `V9_ACTION_FEATURES` (62d, `rust/phase_az/src/features.rs`):
+#   - 37 (`land_enters_tapped_conditional`): deterministic non-zero candidate tie-breaker `((idx + 1) / (n + 1))` on fallback/multi-option collisions
+#   - 39 (`avoidable_delegate`):             `action_is_instant_speed` (1.0 for Instant/Flash spells, instant-speed abilities & special actions, or instant-speed card fraction in SelectCards)
+#   - 52 (`pointer_step_norm`):              normalized option/ability/face/door/branch/color/seat index disambiguator (e.g. ActivateAbility `(ability_index + 1)/8`, ChooseOption, ChooseRoomDoor, ChooseAdventureFace, ChooseTopOrBottom)
+#   - 56 (`deck_synergy_hit_density`):       normalized selection/target/crew/mode/counter count (`min(count, 8) / 8.0`) on SelectCards, Crew/Saddle/Station, SelectTargets, DistributeAmong, etc.
+#   - 57 (`preserves_hold_up_mana`):         pure objective remaining-mana ratio `((own_avail_mana - mv) / max(own_avail_mana, 1)).clamp(0, 1)` when `mv > 0`, else `1.0` (no subjective own-turn instant bias)
+V9_ACTION_EXTRA_FEATURES: tuple[str, ...] = (
+    "deck_synergy_hit_density",  # V10.1 (phase_az): normalized card/target/crew/counter selection count (`min(len, 8) / 8.0`)
+    "preserves_hold_up_mana",  # V10.1 (phase_az): pure objective remaining-mana ratio after paying `mv` (`1.0` if `mv == 0`)
+    "post_attack_crackback_safe",
+    "attack_kills_planeswalker",
+    "block_uses_sac_or_death_fodder",
+    "combat_into_opp_open_trap",
+)
+V9_ACTION_FEATURES: tuple[str, ...] = V5_ACTION_FEATURES + V9_ACTION_EXTRA_FEATURES
+
+# Preserve V7/V8 belief indices 0..5 identically; add 4 Pioneer/1v1/Constructed tactical threat channels (6..9).
+V9_HAND_BELIEF_EXTRA_FEATURES: tuple[str, ...] = (
+    "has_hand_disruption",
+    "has_direct_burn_or_reach",
+    "has_castable_instant_now",
+    "has_pw_or_sweeper_next_turn",
+)
+V9_BELIEF_FEATURES: tuple[str, ...] = V8_BELIEF_FEATURES + V9_HAND_BELIEF_EXTRA_FEATURES
+V9_HAND_SEM_DIM = V5_TEXT_EMB_DIM
+
+# Training-only Entity-Level Suphx Privileged Oracle features per opponent slot (NEVER exported to ONNX!).
+V9_ORACLE_PRIV_STATS_FEATURES: tuple[str, ...] = (
+    "priv_hidden_hand_norm",
+    "priv_hidden_land_ratio",
+    "priv_hidden_avg_cmc_norm",
+    "priv_hidden_castable_now_norm",
+    "priv_hidden_castable_instant_norm",
+    "priv_hidden_creatures_norm",
+    "priv_hidden_removal_norm",
+    "priv_hidden_wipes_norm",
+    "priv_hidden_counters_norm",
+    "priv_hidden_discard_norm",
+    "priv_hidden_burn_dmg_norm",
+    "priv_hidden_planeswalkers_norm",
+    "priv_hidden_draw_tutor_norm",
+    "priv_hidden_max_cmc_norm",
+    "priv_hidden_color_castable_ratio",
+    "priv_hidden_lethal_burn_flag",
+)
+V9_ORACLE_PRIV_TOP3_FEATURES: tuple[str, ...] = (
+    "priv_opp_top3_land_ratio",
+    "priv_opp_top3_avg_cmc_norm",
+    "priv_self_top3_land_ratio",
+    "priv_self_top3_avg_cmc_norm",
+)
+V9_ORACLE_PRIV_FEATURES: tuple[str, ...] = (
+    V9_ORACLE_PRIV_STATS_FEATURES
+    + tuple(f"priv_hidden_hand_sem_{i}" for i in range(V9_HAND_SEM_DIM))
+    + V9_ORACLE_PRIV_TOP3_FEATURES
+)
+
+V9_GLOBAL_DIM = len(V9_GLOBAL_FEATURES)
+V9_OPP_DIM = len(V9_OPP_FEATURES)
+V9_ENTITY_DIM = len(V9_ENTITY_FEATURES)
+V9_DECK_DIM = len(V9_DECK_FEATURES)
+V9_ACTION_DIM = len(V9_ACTION_FEATURES)
+V9_BELIEF_DIM = len(V9_BELIEF_FEATURES)
+V9_DECK_BELIEF_DIM = V9_DECK_DIM
+V9_ORACLE_PRIV_DIM = len(V9_ORACLE_PRIV_FEATURES)
+
+assert V9_GLOBAL_DIM == 52
+assert V9_OPP_DIM == 30
+assert V9_ENTITY_DIM == 82
+assert V9_DECK_STRUCT_DIM == 24
+assert V9_DECK_DIM == 56
+assert V9_ACTION_DIM == 62
+assert V9_BELIEF_DIM == 10
+assert V9_HAND_SEM_DIM == 32
+assert V9_ORACLE_PRIV_DIM == 52
+
+# ---- V11 Schema: Universal Public MTG Action-History Event Tokens (8 x 16d; zero hidden info) ----
+# Captures recent player-visible public actions (lands played, spells cast, abilities activated,
+# combat/subchoices, mana left open, stack depth) without any card IDs, deck IDs, or hidden info.
+
+V11_HISTORY_LEN: int = 8
+
+V11_HISTORY_FEATURES: tuple[str, ...] = (
+    "actor_is_self",
+    "turns_ago_norm",
+    "phase_norm",
+    "is_own_turn",
+    "is_play_land",
+    "is_cast_spell",
+    "is_activate_ability",
+    "is_combat_action",
+    "is_subchoice_or_discard",
+    "spell_cmc_norm",
+    "is_instant_speed",
+    "is_creature_card",
+    "is_noncreature_spell",
+    "card_to_graveyard",
+    "actor_open_mana_after_norm",
+    "stack_depth_norm",
+)
+
+V11_HISTORY_DIM: int = len(V11_HISTORY_FEATURES)
+
+assert V11_HISTORY_LEN == 8
+assert V11_HISTORY_DIM == 16

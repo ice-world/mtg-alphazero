@@ -29,4 +29,4 @@ jobs:
 
       - name: Run unit tests
         run: |
-          pytest -q tests/test_multiformat.py tests/test_training_step.py tests/test_web_studio.py tests/test_model_parity.py
+          pytest -q tests/test_multiformat.py tests/test_training_step.py tests/test_web_studio.py tests/test_model_parity.py tests/test_v11_model.py tests/test_v12_frontier.py tests/test_v13_frontier.py

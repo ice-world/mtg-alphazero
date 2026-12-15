@@ -1,0 +1,102 @@
+{
+  "candidate": "champion.json",
+  "baseline": "PhaseAI(VeryHard)",
+  "planned_pairs": 64,
+  "matched_openings": 64,
+  "matched_opening_hands": 64,
+  "matched_kept_hands": 17,
+  "complete_pairs": 61,
+  "natural_legs": 125,
+  "total_legs": 128,
+  "cand_wins": 36,
+  "base_wins": 20,
+  "cand_win_rate": 0.5902,
+  "base_win_rate": 0.3279,
+  "cand_wilson_95": [
+    0.465,
+    0.7046
+  ],
+  "base_wilson_95": [
+    0.2234,
+    0.4528
+  ],
+  "win_rate_diff": 0.2623,
+  "cand_only_wins": 20,
+  "base_only_wins": 4,
+  "paired_bootstrap_95": [
+    0.1311,
+    0.3934
+  ],
+  "mcnemar_p": 0.0015,
+  "elapsed_sec": 2137.95,
+  "per_deck": {
+    "AzoriusControl": {
+      "planned_pairs": 16,
+      "complete_pairs": 15,
+      "cand_wins": 1,
+      "base_wins": 3,
+      "cand_win_rate": 0.0667,
+      "base_win_rate": 0.2,
+      "win_rate_diff": -0.1333,
+      "h2h_cand_wins": 13,
+      "h2h_total_games": 30
+    },
+    "JundSacrifice": {
+      "planned_pairs": 16,
+      "complete_pairs": 14,
+      "cand_wins": 7,
+      "base_wins": 3,
+      "cand_win_rate": 0.5,
+      "base_win_rate": 0.2143,
+      "win_rate_diff": 0.2857,
+      "h2h_cand_wins": 18,
+      "h2h_total_games": 28
+    },
+    "MonoBlackDemons": {
+      "planned_pairs": 16,
+      "complete_pairs": 16,
+      "cand_wins": 15,
+      "base_wins": 8,
+      "cand_win_rate": 0.9375,
+      "base_win_rate": 0.5,
+      "win_rate_diff": 0.4375,
+      "h2h_cand_wins": 23,
+      "h2h_total_games": 32
+    },
+    "SelesnyaAuras": {
+      "planned_pairs": 16,
+      "complete_pairs": 16,
+      "cand_wins": 13,
+      "base_wins": 6,
+      "cand_win_rate": 0.8125,
+      "base_win_rate": 0.375,
+      "win_rate_diff": 0.4375,
+      "h2h_cand_wins": 23,
+      "h2h_total_games": 32
+    }
+  },
+  "swap_sides": true,
+  "h2h_total_games": 122,
+  "h2h_cand_wins": 77,
+  "h2h_base_wins": 45,
+  "h2h_cand_win_rate": 0.6311,
+  "h2h_base_win_rate": 0.3689,
+  "h2h_cand_wilson_95": [
+    0.5427,
+    0.7115
+  ],
+  "sweeps_2_0": 20,
+  "splits_1_1": 37,
+  "sweeps_0_2": 4,
+  "eval_split": "transfer",
+  "eval_decks": [
+    "MonoBlackDemons",
+    "AzoriusControl",
+    "JundSacrifice",
+    "SelesnyaAuras"
+  ],
+  "pairs_per_deck": 16,
+  "mcts_sims": 160,
+  "model_version": "v0.4.0 (Pioneer V13 Frontier champion iter_036)",
+  "config": "configs/pioneer_v13_frontier.json"
+}

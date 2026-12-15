@@ -33,6 +33,10 @@ public final class OnnxV5Net implements AutoCloseable {
     public final int entityDim;
     public final int actionDim;
     public final int beliefDim;
+    public final int deckDim;
+    public final int handSemDim;
+    public final int deckBeliefDim;
+    public final boolean hasSelfDeckInput;
     public final int hiddenDim;
     public final int numLayers;
     public final int numHeads;
@@ -41,25 +45,27 @@ public final class OnnxV5Net implements AutoCloseable {
 
     private static final class CachedEnc {
         final long hash;
-        final float[] gBuf, oBuf, aBuf, eBuf;
+        final float[] gBuf, oBuf, aBuf, dBuf, eBuf;
         final int nEnt;
         final EncodedV5 encoded;
 
-        CachedEnc(long hash, float[] gBuf, float[] oBuf, float[] aBuf, float[] eBuf, int nEnt, EncodedV5 encoded) {
+        CachedEnc(long hash, float[] gBuf, float[] oBuf, float[] aBuf, float[] dBuf, float[] eBuf, int nEnt, EncodedV5 encoded) {
             this.hash = hash;
             this.gBuf = gBuf;
             this.oBuf = oBuf;
             this.aBuf = aBuf;
+            this.dBuf = dBuf;
             this.eBuf = eBuf;
             this.nEnt = nEnt;
             this.encoded = encoded;
         }
 
-        boolean matches(long h, float[] g, float[] o, float[] a, float[] e, int ne) {
+        boolean matches(long h, float[] g, float[] o, float[] a, float[] d, float[] e, int ne) {
             return this.hash == h && this.nEnt == ne
                 && java.util.Arrays.equals(this.gBuf, g)
                 && java.util.Arrays.equals(this.oBuf, o)
                 && java.util.Arrays.equals(this.aBuf, a)
+                && java.util.Arrays.equals(this.dBuf, d)
                 && java.util.Arrays.equals(this.eBuf, e);
         }
     }
@@ -68,16 +74,18 @@ public final class OnnxV5Net implements AutoCloseable {
         ThreadLocal.withInitial(() -> new java.util.ArrayDeque<>(Math.max(4, ENC_CACHE_CAP)));
 
     public static final class EncodedV5 {
-        public final float[] seatsFlat;      // [4 * D]
-        public final float[] tableCtx;       // [D]
-        public final float[] entHFlat;       // [E * D]
-        public final float[] entMean;        // [D]
-        public final float[] entityMask;     // [E]
-        public final int numEntities;        // E (>= 1)
-        public final float[] initArCtx;      // [D]
-        public final double[] seatWinProbs;  // [4]
+        public final float[] seatsFlat;          // [4 * D]
+        public final float[] tableCtx;           // [D]
+        public final float[] entHFlat;           // [E * D]
+        public final float[] entMean;            // [D]
+        public final float[] entityMask;         // [E]
+        public final int numEntities;            // E (>= 1)
+        public final float[] initArCtx;          // [D]
+        public final double[] seatWinProbs;      // [4]
         public final double value;
-        public final double[][] oppBeliefProbs; // [oppSlots][beliefDim] (zero-padded if legacy 7-output ONNX)
+        public final double[][] oppBeliefProbs;  // [oppSlots][beliefDim] (zero-padded if legacy 7-output ONNX)
+        public final double[][] oppDeckBelief;   // [oppSlots][deckBeliefDim] (empty if V5/V8)
+        public final double[][] oppHandSem;      // [oppSlots][handSemDim] (empty if V5/V8)
 
         EncodedV5(
             float[] seatsFlat,
@@ -89,7 +97,9 @@ public final class OnnxV5Net implements AutoCloseable {
             float[] initArCtx,
             double[] seatWinProbs,
             double value,
-            double[][] oppBeliefProbs
+            double[][] oppBeliefProbs,
+            double[][] oppDeckBelief,
+            double[][] oppHandSem
         ) {
             this.seatsFlat = seatsFlat;
             this.tableCtx = tableCtx;
@@ -101,6 +111,8 @@ public final class OnnxV5Net implements AutoCloseable {
             this.seatWinProbs = seatWinProbs;
             this.value = value;
             this.oppBeliefProbs = oppBeliefProbs;
+            this.oppDeckBelief = oppDeckBelief;
+            this.oppHandSem = oppHandSem;
         }
     }
 
@@ -132,6 +144,9 @@ public final class OnnxV5Net implements AutoCloseable {
         this.entityDim = manifest.get("entity_dim").getAsInt();
         this.actionDim = manifest.get("action_dim").getAsInt();
         this.beliefDim = manifest.has("belief_dim") ? manifest.get("belief_dim").getAsInt() : 3;
+        this.deckDim = manifest.has("deck_dim") ? manifest.get("deck_dim").getAsInt() : 0;
+        this.handSemDim = manifest.has("hand_sem_dim") ? manifest.get("hand_sem_dim").getAsInt() : 0;
+        this.deckBeliefDim = manifest.has("deck_belief_dim") ? manifest.get("deck_belief_dim").getAsInt() : 0;
         this.hiddenDim = manifest.get("hidden_dim").getAsInt();
         this.numLayers = manifest.has("num_layers") ? manifest.get("num_layers").getAsInt() : 4;
         this.numHeads = manifest.has("num_heads") ? manifest.get("num_heads").getAsInt() : 8;
@@ -140,7 +155,7 @@ public final class OnnxV5Net implements AutoCloseable {
         Path encPath = baseDir.resolve(manifest.get("encoder_onnx").getAsString());
         Path ptrPath = baseDir.resolve(manifest.get("pointer_onnx").getAsString());
         if (!Files.isRegularFile(encPath) || !Files.isRegularFile(ptrPath)) {
-            throw new IllegalStateException("Missing V5 ONNX files beside manifest " + manifestPath + ": " + encPath + ", " + ptrPath);
+            throw new IllegalStateException("Missing V5/V9 ONNX files beside manifest " + manifestPath + ": " + encPath + ", " + ptrPath);
         }
 
         try (OrtSession.SessionOptions opts = new OrtSession.SessionOptions()) {
@@ -158,21 +173,42 @@ public final class OnnxV5Net implements AutoCloseable {
             OrtEnvironment e = env();
             this.encoderSession = e.createSession(encPath.toString(), opts);
             this.pointerSession = e.createSession(ptrPath.toString(), opts);
+            this.hasSelfDeckInput = this.deckDim > 0 && this.encoderSession.getInputNames().contains("self_deck");
         } catch (OrtException ex) {
-            throw new IllegalStateException("Failed to initialize ONNX Runtime V5 sessions for " + manifestPath, ex);
+            throw new IllegalStateException("Failed to initialize ONNX Runtime V5/V9 sessions for " + manifestPath, ex);
         }
     }
 
-    private static long hashBuffers(float[] g, float[] o, float[] a, float[] e, int nEnt) {
+    public boolean isV9() {
+        return hasSelfDeckInput || deckDim > 0 || deckBeliefDim > 0 || handSemDim > 0;
+    }
+
+    private static long hashBuffers(float[] g, float[] o, float[] a, float[] d, float[] e, int nEnt) {
         long h = 0x9E3779B97F4A7C15L ^ nEnt;
         for (float v : g) h = (h ^ Float.floatToRawIntBits(v)) * 0xBF58476D1CE4E5B9L;
         for (float v : o) h = (h ^ Float.floatToRawIntBits(v)) * 0x94D049BB133111EBL;
         for (float v : a) h = (h ^ Float.floatToRawIntBits(v)) * 0xBF58476D1CE4E5B9L;
+        if (d != null) {
+            for (float v : d) h = (h ^ Float.floatToRawIntBits(v)) * 0x94D049BB133111EBL;
+        }
         int stride = Math.max(1, e.length / 64);
         for (int i = 0; i < e.length; i += stride) {
             h = (h ^ Float.floatToRawIntBits(e[i])) * 0x94D049BB133111EBL;
         }
         return h ^ (h >>> 31);
+    }
+
+    private static double[][] unpack2D(float[] flat, int rows, int cols) {
+        double[][] out = new double[rows][cols];
+        if (flat == null || rows <= 0 || cols <= 0) return out;
+        int flatCols = flat.length >= rows * cols ? cols : Math.max(1, flat.length / Math.max(1, rows));
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < Math.min(cols, flatCols); c++) {
+                int idx = r * flatCols + c;
+                if (idx < flat.length) out[r][c] = flat[idx];
+            }
+        }
+        return out;
     }
 
     public EncodedV5 encode(EdhFeatures.Observation obs) {
@@ -200,6 +236,12 @@ public final class OnnxV5Net implements AutoCloseable {
             for (int i = 0; i < 4; i++) aliveBuf[i] = 1.0f;
         }
 
+        float[] dBuf = hasSelfDeckInput ? new float[deckDim] : null;
+        if (dBuf != null && obs.selfDeck != null) {
+            int lim = Math.min(deckDim, obs.selfDeck.length);
+            for (int i = 0; i < lim; i++) dBuf[i] = (float) obs.selfDeck[i];
+        }
+
         int rawEnt = obs.entities != null ? obs.entities.length : 0;
         int nEnt = Math.max(1, rawEnt);
         float[] eBuf = new float[nEnt * entityDim];
@@ -218,16 +260,17 @@ public final class OnnxV5Net implements AutoCloseable {
         long h = 0L;
         java.util.ArrayDeque<CachedEnc> cache = null;
         if (ENC_CACHE_CAP > 0) {
-            h = hashBuffers(gBuf, oBuf, aliveBuf, eBuf, nEnt);
+            h = hashBuffers(gBuf, oBuf, aliveBuf, dBuf, eBuf, nEnt);
             cache = encCache.get();
             for (CachedEnc ce : cache) {
-                if (ce.matches(h, gBuf, oBuf, aliveBuf, eBuf, nEnt)) {
+                if (ce.matches(h, gBuf, oBuf, aliveBuf, dBuf, eBuf, nEnt)) {
                     return ce.encoded;
                 }
             }
         }
 
         OrtEnvironment e = env();
+        OnnxTensor tD = null;
         try (
             OnnxTensor tG = OnnxTensor.createTensor(e, FloatBuffer.wrap(gBuf), new long[] {1, globalDim});
             OnnxTensor tO = OnnxTensor.createTensor(e, FloatBuffer.wrap(oBuf), new long[] {1, oppSlots, oppDim});
@@ -239,6 +282,10 @@ public final class OnnxV5Net implements AutoCloseable {
             inputs.put("global_state", tG);
             inputs.put("opponents", tO);
             inputs.put("seat_alive", tA);
+            if (hasSelfDeckInput) {
+                tD = OnnxTensor.createTensor(e, FloatBuffer.wrap(dBuf), new long[] {1, deckDim});
+                inputs.put("self_deck", tD);
+            }
             inputs.put("entities", tE);
             inputs.put("entity_mask", tM);
 
@@ -255,31 +302,34 @@ public final class OnnxV5Net implements AutoCloseable {
                 for (int i = 0; i < Math.min(4, probsF.length); i++) probs[i] = probsF[i];
                 double val = valF.length > 0 ? valF[0] : 0.0;
 
-                double[][] beliefProbs = new double[oppSlots][beliefDim];
-                if (res.size() >= 8) {
-                    float[] bF = flattenFloatTensor((OnnxTensor) res.get(7));
-                    int bCols = bF.length >= oppSlots * beliefDim ? beliefDim : Math.max(1, bF.length / Math.max(1, oppSlots));
-                    for (int s = 0; s < oppSlots; s++) {
-                        for (int k = 0; k < Math.min(beliefDim, bCols); k++) {
-                            int idx = s * bCols + k;
-                            if (idx < bF.length) beliefProbs[s][k] = bF[idx];
-                        }
-                    }
-                }
+                double[][] beliefProbs = res.size() >= 8
+                    ? unpack2D(flattenFloatTensor((OnnxTensor) res.get(7)), oppSlots, beliefDim)
+                    : new double[oppSlots][beliefDim];
+                double[][] deckBelief = (res.size() >= 9 && deckBeliefDim > 0)
+                    ? unpack2D(flattenFloatTensor((OnnxTensor) res.get(8)), oppSlots, deckBeliefDim)
+                    : new double[oppSlots][deckBeliefDim];
+                double[][] handSem = (res.size() >= 10 && handSemDim > 0)
+                    ? unpack2D(flattenFloatTensor((OnnxTensor) res.get(9)), oppSlots, handSemDim)
+                    : new double[oppSlots][handSemDim];
 
-                EncodedV5 out = new EncodedV5(seatsFlat, tableCtx, entHFlat, entMean, emBuf, nEnt, initArCtx, probs, val, beliefProbs);
+                EncodedV5 out = new EncodedV5(
+                    seatsFlat, tableCtx, entHFlat, entMean, emBuf, nEnt, initArCtx, probs, val,
+                    beliefProbs, deckBelief, handSem
+                );
                 if (cache != null) {
                     if (cache.size() >= ENC_CACHE_CAP) cache.removeFirst();
-                    cache.addLast(new CachedEnc(h, gBuf, oBuf, aliveBuf, eBuf, nEnt, out));
+                    cache.addLast(new CachedEnc(h, gBuf, oBuf, aliveBuf, dBuf, eBuf, nEnt, out));
                 }
                 return out;
             }
         } catch (OrtException ex) {
-            throw new IllegalStateException("ONNX V5 encoder inference failed", ex);
+            throw new IllegalStateException("ONNX V5/V9 encoder inference failed", ex);
+        } finally {
+            if (tD != null) tD.close();
         }
     }
 
-    /** V8 Batched ONNX encoder evaluation (B >= 1): pads entities to maxE for high SIMD throughput in MCTS leaf batches. */
+    /** V8/V9 Batched ONNX encoder evaluation (B >= 1): pads entities to maxE for high SIMD throughput in MCTS leaf batches. */
     public EncodedV5[] encodeBatch(List<EdhFeatures.Observation> batch) {
         int bsz = batch != null ? batch.size() : 0;
         if (bsz <= 0) return new EncodedV5[0];
@@ -295,6 +345,7 @@ public final class OnnxV5Net implements AutoCloseable {
         float[] gBuf = new float[bsz * globalDim];
         float[] oBuf = new float[bsz * oppSlots * oppDim];
         float[] aBuf = new float[bsz * 4];
+        float[] dBuf = hasSelfDeckInput ? new float[bsz * deckDim] : null;
         float[] eBuf = new float[bsz * maxE * entityDim];
         float[] emBuf = new float[bsz * maxE];
 
@@ -324,6 +375,11 @@ public final class OnnxV5Net implements AutoCloseable {
             } else {
                 for (int i = 0; i < 4; i++) aBuf[b * 4 + i] = 1.0f;
             }
+            if (dBuf != null && obs.selfDeck != null) {
+                int lim = Math.min(deckDim, obs.selfDeck.length);
+                int off = b * deckDim;
+                for (int i = 0; i < lim; i++) dBuf[off + i] = (float) obs.selfDeck[i];
+            }
             if (obs.entities != null && obs.entities.length > 0) {
                 int eBase = b * maxE * entityDim;
                 int mBase = b * maxE;
@@ -339,6 +395,7 @@ public final class OnnxV5Net implements AutoCloseable {
         }
 
         OrtEnvironment e = env();
+        OnnxTensor tD = null;
         try (
             OnnxTensor tG = OnnxTensor.createTensor(e, FloatBuffer.wrap(gBuf), new long[] {bsz, globalDim});
             OnnxTensor tO = OnnxTensor.createTensor(e, FloatBuffer.wrap(oBuf), new long[] {bsz, oppSlots, oppDim});
@@ -350,6 +407,10 @@ public final class OnnxV5Net implements AutoCloseable {
             inputs.put("global_state", tG);
             inputs.put("opponents", tO);
             inputs.put("seat_alive", tA);
+            if (hasSelfDeckInput) {
+                tD = OnnxTensor.createTensor(e, FloatBuffer.wrap(dBuf), new long[] {bsz, deckDim});
+                inputs.put("self_deck", tD);
+            }
             inputs.put("entities", tE);
             inputs.put("entity_mask", tM);
 
@@ -362,11 +423,15 @@ public final class OnnxV5Net implements AutoCloseable {
                 float[] probsAll = flattenFloatTensor((OnnxTensor) res.get(5));
                 float[] valAll = flattenFloatTensor((OnnxTensor) res.get(6));
                 float[] belAll = res.size() >= 8 ? flattenFloatTensor((OnnxTensor) res.get(7)) : null;
+                float[] dbAll = (res.size() >= 9 && deckBeliefDim > 0) ? flattenFloatTensor((OnnxTensor) res.get(8)) : null;
+                float[] hsAll = (res.size() >= 10 && handSemDim > 0) ? flattenFloatTensor((OnnxTensor) res.get(9)) : null;
 
                 EncodedV5[] outs = new EncodedV5[bsz];
                 int seatsStride = 4 * hiddenDim;
                 int entStride = maxE * hiddenDim;
                 int belStride = oppSlots * beliefDim;
+                int dbStride = oppSlots * deckBeliefDim;
+                int hsStride = oppSlots * handSemDim;
                 for (int b = 0; b < bsz; b++) {
                     float[] seatsFlat = new float[seatsStride];
                     System.arraycopy(seatsAll, b * seatsStride, seatsFlat, 0, seatsStride);
@@ -391,12 +456,33 @@ public final class OnnxV5Net implements AutoCloseable {
                             }
                         }
                     }
-                    outs[b] = new EncodedV5(seatsFlat, tableCtx, entHFlat, entMean, maskSlice, maxE, initAr, probs, val, beliefProbs);
+                    double[][] deckBel = new double[oppSlots][deckBeliefDim];
+                    if (dbAll != null && dbAll.length >= (b + 1) * dbStride) {
+                        for (int s = 0; s < oppSlots; s++) {
+                            for (int k = 0; k < deckBeliefDim; k++) {
+                                deckBel[s][k] = dbAll[b * dbStride + s * deckBeliefDim + k];
+                            }
+                        }
+                    }
+                    double[][] handSem = new double[oppSlots][handSemDim];
+                    if (hsAll != null && hsAll.length >= (b + 1) * hsStride) {
+                        for (int s = 0; s < oppSlots; s++) {
+                            for (int k = 0; k < handSemDim; k++) {
+                                handSem[s][k] = hsAll[b * hsStride + s * handSemDim + k];
+                            }
+                        }
+                    }
+                    outs[b] = new EncodedV5(
+                        seatsFlat, tableCtx, entHFlat, entMean, maskSlice, maxE, initAr, probs, val,
+                        beliefProbs, deckBel, handSem
+                    );
                 }
                 return outs;
             }
         } catch (OrtException ex) {
-            throw new IllegalStateException("ONNX V5 batched encoder inference failed", ex);
+            throw new IllegalStateException("ONNX V5/V9 batched encoder inference failed", ex);
+        } finally {
+            if (tD != null) tD.close();
         }
     }
 
@@ -473,7 +559,7 @@ public final class OnnxV5Net implements AutoCloseable {
                 return new PointerResult(logits, nextAr);
             }
         } catch (OrtException ex) {
-            throw new IllegalStateException("ONNX V5 pointer inference failed", ex);
+            throw new IllegalStateException("ONNX V5/V9 pointer inference failed", ex);
         }
     }
 

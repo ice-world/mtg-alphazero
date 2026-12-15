@@ -254,13 +254,8 @@ def run_replay_games(
     game_timeout_sec: int = 480,
     embed_art: bool = True,
     art_cache_dir: Path | None = None,
-    game_format: str = "Commander",
-    num_players: int = 4,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    """Run 1+ MTG games with `-Daz.replayLog` enabled and render an interactive HTML replay."""
-    n_players = int(num_players)
-    if n_players < 2 or n_players > 4:
-        raise ValueError(f"num_players must be in [2, 4], got {n_players}")
+    """Run 1+ Commander games with `-Daz.replayLog` enabled and render an interactive HTML replay."""
     forge = resolve_forge_dir(forge_dir)
     d_dir = (deck_dir or (REPO_ROOT / "decks")).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -269,19 +264,13 @@ def run_replay_games(
     rng = random.Random(seed)
     chosen_decks = [deck] if deck else list(eval_decks)
     jobs: list[dict[str, Any]] = []
-    need_opps = n_players - 1
     for i in range(max(1, int(num_games))):
         subj_deck = chosen_decks[i % len(chosen_decks)]
         opps_avail = [d for d in opponent_pool if d != subj_deck]
-        if len(opps_avail) < need_opps:
+        if len(opps_avail) < 3:
             opps_avail = [d for d in (opponent_pool + eval_decks) if d != subj_deck]
-        if len(opps_avail) >= need_opps:
-            opps = rng.sample(opps_avail, need_opps)
-        elif opponent_pool:
-            opps = [rng.choice(opponent_pool) for _ in range(need_opps)]
-        else:
-            opps = [subj_deck] * need_opps
-        seat = i % n_players
+        opps = rng.sample(opps_avail, 3)
+        seat = i % 4
         pod = list(opps)
         pod.insert(seat, subj_deck)
         jobs.append(
@@ -313,7 +302,6 @@ def run_replay_games(
         integrity_audit=False,
         gzip_trajectories=False,
         replay_log=replay_jsonl,
-        game_format=game_format,
     )
     games_summary = out_dir / "games_summary.jsonl"
     games_summary.write_text(

@@ -310,9 +310,28 @@ public final class AlphaZeroNet {
             && (onnxV5.oppDim >= EdhFeatures.V8_OPP_DIM || onnxV5.beliefDim >= EdhFeatures.V8_BELIEF_DIM);
     }
 
+    public boolean isV9() {
+        return arch == Arch.V5_ONNX && onnxV5 != null && onnxV5.isV9();
+    }
+
+    public int globalDim() {
+        if (arch == Arch.V5_ONNX && onnxV5 != null) return onnxV5.globalDim;
+        return stateDim;
+    }
+
     public int oppDim() {
         if (arch == Arch.V5_ONNX && onnxV5 != null) return onnxV5.oppDim;
         return OPP_DIM;
+    }
+
+    public int entityDim() {
+        if (arch == Arch.V5_ONNX && onnxV5 != null) return onnxV5.entityDim;
+        return entityDim;
+    }
+
+    public int deckDim() {
+        if (arch == Arch.V5_ONNX && onnxV5 != null) return onnxV5.deckDim;
+        return 0;
     }
 
     public int beliefDim() {
@@ -322,6 +341,16 @@ public final class AlphaZeroNet {
 
     public int actionDim() {
         return actionDim;
+    }
+
+    public double[][] oppDeckBeliefFromEncoded(EncodedObs enc) {
+        if (arch == Arch.V5_ONNX && enc != null && enc.v5 != null) return enc.v5.oppDeckBelief;
+        return null;
+    }
+
+    public double[][] oppHandSemFromEncoded(EncodedObs enc) {
+        if (arch == Arch.V5_ONNX && enc != null && enc.v5 != null) return enc.v5.oppHandSem;
+        return null;
     }
 
     public EncodedObs[] encodeObservationsBatch(List<EdhFeatures.Observation> batch) {
@@ -857,6 +886,9 @@ public final class AlphaZeroNet {
                 for (JsonElement el : inp.getAsJsonArray("group_ids")) groupIds.add(el.getAsInt());
             }
             EdhFeatures.Observation obs = new EdhFeatures.Observation(globalState, opponents, seatAlive, entities, new int[entities.length], 0, 0);
+            if (inp.has("self_deck")) {
+                obs.selfDeck = vec(inp, "self_deck");
+            }
             EncodedObs enc = net.encodeObservation(obs);
             double[] seatWinProbs = net.seatWinProbsFromEncoded(enc);
             double value = net.valueFromEncoded(enc);
@@ -868,6 +900,10 @@ public final class AlphaZeroNet {
             out.put("seat_win_probs", seatWinProbs);
             if (net.isV5() && enc.v5 != null && enc.v5.oppBeliefProbs != null) {
                 out.put("opp_belief_probs", enc.v5.oppBeliefProbs);
+            }
+            if (net.isV9() && enc.v5 != null) {
+                if (enc.v5.oppDeckBelief != null) out.put("opp_deck_belief", enc.v5.oppDeckBelief);
+                if (enc.v5.oppHandSem != null) out.put("opp_hand_sem", enc.v5.oppHandSem);
             }
             out.put("logits", logits);
             out.put("log_probs", logProbs);

@@ -1,0 +1,2410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>V10 Phase Arena — AlphaZero × phase.rs</title>
+<style>
+  :root {
+    --bg-void: #070b12;
+    --bg-panel: #0e1420;
+    --bg-card: #141c2c;
+    --bg-card-hover: #1a2538;
+    --bg-input: #0a101a;
+    --border-subtle: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(226, 182, 89, 0.36);
+    --text-primary: #eef2f8;
+    --text-secondary: #9aa7bd;
+    --text-muted: #64748b;
+    --gold: #e2b659;
+    --gold-bright: #f6d37b;
+    --gold-dim: rgba(226, 182, 89, 0.16);
+    --cyan: #38bdf8;
+    --cyan-dim: rgba(56, 189, 248, 0.16);
+    --emerald: #34d399;
+    --emerald-dim: rgba(52, 211, 153, 0.16);
+    --violet: #a78bfa;
+    --rose: #fb7185;
+    --rose-dim: rgba(251, 113, 133, 0.16);
+    --sidebar-w: 340px;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-void);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Custom thin dark scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.22);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(226, 182, 89, 0.45);
+  }
+
+  .app-shell {
+    display: flex;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: radial-gradient(circle at 22% 18%, #121c2e 0%, #070b12 62%);
+  }
+
+  /* ================= LEFT ARENA STAGE (80% -> 100%) ================= */
+  .stage-pane {
+    position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    background: #05080f;
+    display: flex;
+    flex-direction: column;
+  }
+
+  #phaseFrame {
+    width: 100%;
+    height: 100%;
+    border: none;
+    display: block;
+    background: #05080f;
+  }
+
+  .stage-toolbar {
+    position: absolute;
+    top: 10px;
+    right: 12px;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    background: rgba(10, 15, 25, 0.84);
+    border: 1px solid rgba(226, 182, 89, 0.26);
+    border-radius: 999px;
+    backdrop-filter: blur(10px);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+
+  .stage-pill-stat {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px 0 6px;
+    font-size: 12px;
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+    border-right: 1px solid var(--border-subtle);
+  }
+
+  .app-shell.sidebar-collapsed .stage-pill-stat.has-match {
+    display: inline-flex;
+  }
+
+  .mini-win-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--gold);
+    box-shadow: 0 0 8px rgba(226, 182, 89, 0.7);
+  }
+
+  .icon-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+  }
+  .icon-btn:hover {
+    background: rgba(226, 182, 89, 0.16);
+    border-color: rgba(226, 182, 89, 0.4);
+    color: var(--gold-bright);
+  }
+  .icon-btn:active {
+    transform: translateY(1px);
+  }
+  .icon-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .stage-collapsed-only {
+    display: none;
+  }
+  .app-shell.sidebar-collapsed .stage-collapsed-only.has-match {
+    display: inline-flex;
+  }
+
+  /* Empty / Welcome Splash over iframe before first match */
+  .stage-empty {
+    position: absolute;
+    inset: 0;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    background:
+      radial-gradient(ellipse at 50% 35%, rgba(226, 182, 89, 0.10) 0%, transparent 55%),
+      radial-gradient(ellipse at 25% 80%, rgba(56, 189, 248, 0.09) 0%, transparent 50%),
+      #070b12;
+  }
+  .stage-empty.hidden {
+    display: none;
+  }
+
+  .empty-card {
+    max-width: 480px;
+    width: 100%;
+    padding: 28px 30px;
+    border-radius: var(--radius-lg);
+    background: linear-gradient(165deg, rgba(20, 28, 44, 0.94), rgba(11, 16, 27, 0.96));
+    border: 1px solid rgba(226, 182, 89, 0.28);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    text-align: center;
+  }
+
+  .empty-crest {
+    width: 56px;
+    height: 56px;
+    margin: 0 auto 14px;
+    border-radius: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 26px;
+    background: linear-gradient(135deg, rgba(226, 182, 89, 0.24), rgba(56, 189, 248, 0.18));
+    border: 1px solid rgba(226, 182, 89, 0.45);
+    box-shadow: 0 0 28px rgba(226, 182, 89, 0.18);
+  }
+
+  .empty-card h1 {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+  }
+  .empty-card p {
+    color: var(--text-secondary);
+    font-size: 13px;
+    margin-bottom: 18px;
+  }
+
+  .empty-stats {
+    display: flex;
+    justify-content: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+  }
+
+  .stat-chip {
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+  }
+  .stat-chip strong {
+    color: var(--gold-bright);
+  }
+
+  /* ================= RIGHT COLLAPSIBLE SIDEBAR (340px) ================= */
+  .sidebar {
+    width: var(--sidebar-w);
+    flex: 0 0 var(--sidebar-w);
+    height: 100%;
+    background: linear-gradient(180deg, #0f1623 0%, #0b101a 100%);
+    border-left: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+                flex-basis 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 0.18s ease;
+  }
+
+  .app-shell.sidebar-collapsed .sidebar {
+    width: 0;
+    flex-basis: 0;
+    border-left-color: transparent;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .sidebar-header {
+    flex: 0 0 auto;
+    padding: 12px 14px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: rgba(255, 255, 255, 0.02);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .brand-gem {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    background: linear-gradient(135deg, rgba(226, 182, 89, 0.26), rgba(56, 189, 248, 0.20));
+    border: 1px solid rgba(226, 182, 89, 0.45);
+  }
+
+  .brand-text {
+    min-width: 0;
+  }
+  .brand-title {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    letter-spacing: 0.03em;
+  }
+
+  .conn-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(100, 116, 139, 0.16);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .conn-badge .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+  .conn-badge.sse {
+    background: var(--emerald-dim);
+    border-color: rgba(52, 211, 153, 0.35);
+    color: var(--emerald);
+  }
+  .conn-badge.sse .dot {
+    background: var(--emerald);
+    box-shadow: 0 0 6px var(--emerald);
+  }
+  .conn-badge.poll {
+    background: var(--gold-dim);
+    border-color: rgba(226, 182, 89, 0.35);
+    color: var(--gold-bright);
+  }
+  .conn-badge.poll .dot {
+    background: var(--gold);
+  }
+  .conn-badge.offline {
+    background: var(--rose-dim);
+    border-color: rgba(251, 113, 133, 0.35);
+    color: var(--rose);
+  }
+  .conn-badge.offline .dot {
+    background: var(--rose);
+  }
+
+  .sidebar-scroll {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 12px 12px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+
+  /* Mode Switcher Tabs */
+  .mode-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .mode-tab {
+    appearance: none;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 7px 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    text-align: center;
+  }
+  .mode-tab:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.04);
+  }
+  .mode-tab.active {
+    background: linear-gradient(135deg, rgba(226, 182, 89, 0.22), rgba(226, 182, 89, 0.09));
+    border-color: rgba(226, 182, 89, 0.45);
+    color: var(--gold-bright);
+    box-shadow: 0 2px 10px rgba(226, 182, 89, 0.12);
+  }
+
+  /* Cards & Sections */
+  .panel-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .section-title {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .section-toggle {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 2px 5px;
+    border-radius: 4px;
+  }
+  .section-toggle:hover {
+    color: var(--gold-bright);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .setup-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .setup-body.collapsed {
+    display: none;
+  }
+
+  /* Seat Configuration Cards */
+  .seat-box {
+    border-radius: 8px;
+    padding: 8px 9px;
+    background: rgba(8, 12, 20, 0.65);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .seat-box.seat-0 {
+    border-left: 3px solid var(--gold);
+  }
+  .seat-box.seat-1 {
+    border-left: 3px solid var(--cyan);
+  }
+
+  .seat-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }
+  .seat-0 .seat-label-row {
+    color: var(--gold-bright);
+  }
+  .seat-1 .seat-label-row {
+    color: var(--cyan);
+  }
+  .seat-role-tag {
+    font-weight: 500;
+    color: var(--text-muted);
+    font-size: 11px;
+  }
+
+  .field-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .field-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .field-row label {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  select, input[type="number"] {
+    width: 100%;
+    min-width: 0;
+    height: 30px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-family: var(--font-sans);
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  select:focus, input[type="number"]:focus {
+    border-color: var(--gold);
+    box-shadow: 0 0 0 2px rgba(226, 182, 89, 0.18);
+  }
+
+  .model-row {
+    transition: opacity 0.15s ease;
+  }
+  .model-row.hidden {
+    display: none;
+  }
+
+  /* Slider & Toggle */
+  .slider-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .slider-val {
+    font-family: var(--font-mono);
+    color: var(--gold-bright);
+    font-weight: 600;
+  }
+
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--gold);
+    cursor: pointer;
+    height: 18px;
+  }
+
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: rgba(8, 12, 20, 0.55);
+    border: 1px solid var(--border-subtle);
+    cursor: pointer;
+    user-select: none;
+  }
+  .toggle-row span {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .toggle-row small {
+    display: block;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
+  .switch {
+    position: relative;
+    width: 36px;
+    height: 20px;
+    flex: 0 0 auto;
+  }
+  .switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+  .switch-track {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: #243047;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    transition: background 0.18s ease, border-color 0.18s ease;
+  }
+  .switch-track::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #cbd5e1;
+    transition: transform 0.18s ease, background 0.18s ease;
+  }
+  .switch input:checked + .switch-track {
+    background: rgba(226, 182, 89, 0.34);
+    border-color: var(--gold);
+  }
+  .switch input:checked + .switch-track::after {
+    transform: translateX(16px);
+    background: var(--gold-bright);
+  }
+
+  /* Primary Action Buttons */
+  .actions-row {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 6px;
+  }
+
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .btn-primary {
+    background: linear-gradient(135deg, #d4a03e 0%, #b87e22 100%);
+    border-color: #f3cf7a;
+    color: #0b0e14;
+    box-shadow: 0 4px 14px rgba(212, 160, 62, 0.28);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: linear-gradient(135deg, #e5b75a 0%, #c88d2c 100%);
+    box-shadow: 0 6px 18px rgba(212, 160, 62, 0.4);
+  }
+
+  .btn-secondary {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.32);
+    color: #bae6fd;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #ffffff;
+  }
+
+  .btn-ghost {
+    background: rgba(255, 255, 255, 0.05);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(226, 182, 89, 0.35);
+    color: var(--gold-bright);
+  }
+
+  /* AI-vs-AI Live Playback Bar */
+  .playback-card {
+    background: linear-gradient(145deg, rgba(20, 29, 46, 0.96), rgba(14, 20, 32, 0.96));
+    border: 1px solid rgba(56, 189, 248, 0.26);
+    border-radius: var(--radius-md);
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .status-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .turn-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    font-family: var(--font-mono);
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    color: #bae6fd;
+  }
+  .turn-badge.paused {
+    background: var(--gold-dim);
+    border-color: rgba(226, 182, 89, 0.45);
+    color: var(--gold-bright);
+  }
+  .turn-badge.gameover {
+    background: var(--emerald-dim);
+    border-color: rgba(52, 211, 153, 0.45);
+    color: var(--emerald);
+  }
+
+  .game-code-pill {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .playback-btns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  /* ================= BRAIN X-RAY TELEMETRY PANEL ================= */
+  .brain-card {
+    background: linear-gradient(180deg, #131b2b 0%, #0f1623 100%);
+    border: 1px solid rgba(226, 182, 89, 0.24);
+    border-radius: var(--radius-md);
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .meta-pill {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--gold-bright);
+    background: var(--gold-dim);
+    border: 1px solid rgba(226, 182, 89, 0.3);
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  /* Dual-seat Win% Progress Bar */
+  .winbar-labels {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 4px;
+    font-size: 11px;
+  }
+  .winbar-seat {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+  }
+  .winbar-seat.right {
+    justify-content: flex-end;
+    text-align: right;
+  }
+  .winbar-name {
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100px;
+  }
+  .winbar-pct {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .winbar-seat.left .winbar-pct { color: var(--gold-bright); }
+  .winbar-seat.right .winbar-pct { color: var(--cyan); }
+
+  .winbar-track {
+    position: relative;
+    height: 10px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.35);
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .winbar-fill-0 {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 50%;
+    background: linear-gradient(90deg, #b88328 0%, #f1ca70 100%);
+    transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .winbar-midline {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: rgba(255, 255, 255, 0.55);
+    z-index: 2;
+  }
+
+  /* SVG Win-Probability Sparkline */
+  .sparkline-wrap {
+    background: rgba(6, 10, 17, 0.72);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 6px 7px 4px;
+  }
+  .sparkline-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    margin-bottom: 3px;
+  }
+  #winSparkline {
+    width: 100%;
+    height: 74px;
+    display: block;
+    overflow: visible;
+  }
+
+  /* Latest Decision Banner */
+  .chosen-box {
+    background: rgba(226, 182, 89, 0.08);
+    border: 1px solid rgba(226, 182, 89, 0.25);
+    border-radius: 8px;
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .chosen-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+  .chosen-actor {
+    font-weight: 700;
+    color: var(--gold-bright);
+  }
+  .chosen-desc {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+
+  /* Top-5 MCTS Candidate Actions Table */
+  .sub-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-secondary);
+    letter-spacing: 0.03em;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .actions-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 11px;
+  }
+  .actions-table th {
+    text-align: left;
+    color: var(--text-muted);
+    font-weight: 600;
+    padding: 4px 4px 5px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .actions-table th.num, .actions-table td.num {
+    text-align: right;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .actions-table td {
+    padding: 5px 4px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+    vertical-align: middle;
+  }
+  .actions-table tr.chosen-row {
+    background: rgba(226, 182, 89, 0.11);
+  }
+  .actions-table tr.chosen-row td:first-child {
+    box-shadow: inset 2px 0 0 var(--gold);
+  }
+
+  .act-desc {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text-primary);
+  }
+  .act-star {
+    color: var(--gold-bright);
+    flex: 0 0 auto;
+    font-size: 11px;
+  }
+
+  .bar-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+  }
+  .mini-bar-bg {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .mini-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+  }
+  .mini-bar-fill.prior {
+    background: linear-gradient(90deg, #6366f1, #a78bfa);
+  }
+  .mini-bar-fill.mcts {
+    background: linear-gradient(90deg, #d4a03e, #34d399);
+  }
+
+  .q-pos { color: var(--emerald); font-weight: 700; }
+  .q-mid { color: var(--gold-bright); font-weight: 600; }
+  .q-neg { color: var(--rose); font-weight: 600; }
+
+  .table-empty {
+    text-align: center;
+    color: var(--text-muted);
+    padding: 12px 6px !important;
+    font-style: italic;
+  }
+
+  /* Compact Live Move Log */
+  .moves-list {
+    max-height: 168px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-right: 2px;
+  }
+
+  .move-item {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background: rgba(7, 11, 18, 0.62);
+    border: 1px solid rgba(148, 163, 184, 0.08);
+    font-size: 11px;
+  }
+  .move-turn {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--gold);
+    background: rgba(226, 182, 89, 0.12);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .move-main {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .move-actor {
+    color: var(--cyan);
+    font-weight: 600;
+    margin-right: 4px;
+  }
+  .move-val {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translate(-50%, 16px);
+    z-index: 99;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: rgba(14, 20, 32, 0.95);
+    border: 1px solid rgba(226, 182, 89, 0.45);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+    max-width: min(520px, 90vw);
+    text-align: center;
+  }
+  .toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+  .toast.error {
+    border-color: rgba(251, 113, 133, 0.65);
+    color: #fecdd3;
+  }
+
+  @media (max-width: 860px) {
+    :root {
+      --sidebar-w: 310px;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell" id="appShell">
+  <!-- LEFT MAIN STAGE (80% width, expandable to 100%) -->
+  <main class="stage-pane">
+    <div class="stage-toolbar" role="toolbar" aria-label="Arena 窗口控制">
+      <div class="stage-pill-stat" id="collapsedWinPill" title="Seat 0 胜率与当前回合">
+        <span class="mini-win-dot"></span>
+        <span id="collapsedStatText">T0 · 50%</span>
+      </div>
+      <button type="button" class="icon-btn stage-collapsed-only" id="miniPauseBtn" title="暂停 / 继续 (Space)">⏸</button>
+      <button type="button" class="icon-btn stage-collapsed-only" id="miniStepBtn" title="单步推进">⏭</button>
+      <button type="button" class="icon-btn" id="reloadFrameBtn" title="刷新 phase.rs 对战桌面">↻</button>
+      <button type="button" class="icon-btn" id="openTabBtn" title="在新标签页打开原版 phase.rs UI">↗</button>
+      <button type="button" class="icon-btn" id="toggleSidebarBtn" title="折叠 / 展开右侧控制台">⇥ 控制台</button>
+    </div>
+
+    <div class="stage-empty" id="stageEmpty">
+      <div class="empty-card">
+        <div class="empty-crest">⚔️</div>
+        <h1>V10 Phase Arena</h1>
+        <p>在官方原生 <strong>phase.rs</strong> 对战桌面中与 AlphaZero V10 ONNX + O(1)-Fork MCTS 实时对弈，或双 AI 明牌观战并透视每一步神经网络胜率与 MCTS 搜索树。</p>
+        <div class="empty-stats">
+          <span class="stat-chip">卡组池 <strong id="emptyDeckCount">--</strong></span>
+          <span class="stat-chip">ONNX 权重 <strong id="emptyModelCount">--</strong></span>
+          <span class="stat-chip">引擎 <strong>phase.rs Rust</strong></span>
+        </div>
+        <button type="button" class="btn btn-primary" id="quickStartBtn" style="width:100%; padding: 10px 14px; font-size: 13px;">🚀 立即开始新对局</button>
+      </div>
+    </div>
+
+    <iframe id="phaseFrame" title="phase.rs Arena UI" allow="autoplay; clipboard-read; clipboard-write"></iframe>
+  </main>
+
+  <!-- RIGHT COLLAPSIBLE SIDEBAR (340px) -->
+  <aside class="sidebar" id="sidebar" aria-label="AlphaZero V10 控制台与脑内透视">
+    <header class="sidebar-header">
+      <div class="brand">
+        <div class="brand-gem">🧠</div>
+        <div class="brand-text">
+          <div class="brand-title">V10 Phase Arena</div>
+          <div class="brand-sub">AlphaZero × phase.rs</div>
+        </div>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <span class="conn-badge" id="connBadge"><span class="dot"></span><span id="connText">连接中</span></span>
+        <button type="button" class="icon-btn" id="sidebarCollapseInnerBtn" title="收起侧边栏 (全屏对战)">⇥</button>
+      </div>
+    </header>
+
+    <div class="sidebar-scroll">
+      <!-- Mode Switcher Tabs -->
+      <div class="mode-tabs" id="modeTabs" role="tablist">
+        <button type="button" class="mode-tab active" data-mode="human-vs-ai" role="tab" aria-selected="true">🧑 人机对战</button>
+        <button type="button" class="mode-tab" data-mode="ai-vs-ai" role="tab" aria-selected="false">🤖 双 AI 观战</button>
+      </div>
+
+      <!-- Match Setup Card -->
+      <section class="panel-card" id="setupCard">
+        <div class="section-head">
+          <span class="section-title">⚙️ 对局配置</span>
+          <button type="button" class="section-toggle" id="toggleSetupBtn">收起 ▴</button>
+        </div>
+
+        <div class="setup-body" id="setupBody">
+          <!-- Seat 0 -->
+          <div class="seat-box seat-0">
+            <div class="seat-label-row">
+              <span>Seat 0 · 先手</span>
+              <span class="seat-role-tag" id="seat0Tag">Human</span>
+            </div>
+            <div class="field-grid">
+              <div class="field-row">
+                <label for="seat0Deck">卡组 (Deck)</label>
+                <select id="seat0Deck"></select>
+              </div>
+              <div class="field-row">
+                <label for="seat0Kind">控制者 (Controller)</label>
+                <select id="seat0Kind">
+                  <option value="human">🧑 Human</option>
+                  <option value="v10_mcts">🧠 V10 ONNX + MCTS</option>
+                  <option value="v10_searchless">⚡ V10 Searchless</option>
+                  <option value="phase_ai:very_hard">🤖 PhaseAI VeryHard</option>
+                  <option value="phase_ai:hard">🤖 PhaseAI Hard</option>
+                  <option value="phase_ai:medium">🤖 PhaseAI Medium</option>
+                  <option value="phase_ai:easy">🤖 PhaseAI Easy</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-row model-row hidden" id="seat0ModelRow">
+              <label for="seat0Model">Seat 0 ONNX 模型</label>
+              <select id="seat0Model"></select>
+            </div>
+          </div>
+
+          <!-- Seat 1 -->
+          <div class="seat-box seat-1">
+            <div class="seat-label-row">
+              <span>Seat 1 · 后手</span>
+              <span class="seat-role-tag" id="seat1Tag">V10 MCTS</span>
+            </div>
+            <div class="field-grid">
+              <div class="field-row">
+                <label for="seat1Deck">卡组 (Deck)</label>
+                <select id="seat1Deck"></select>
+              </div>
+              <div class="field-row">
+                <label for="seat1Kind">控制者 (Controller)</label>
+                <select id="seat1Kind">
+                  <option value="human">🧑 Human</option>
+                  <option value="v10_mcts" selected>🧠 V10 ONNX + MCTS</option>
+                  <option value="v10_searchless">⚡ V10 Searchless</option>
+                  <option value="phase_ai:very_hard">🤖 PhaseAI VeryHard</option>
+                  <option value="phase_ai:hard">🤖 PhaseAI Hard</option>
+                  <option value="phase_ai:medium">🤖 PhaseAI Medium</option>
+                  <option value="phase_ai:easy">🤖 PhaseAI Easy</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-row model-row" id="seat1ModelRow">
+              <label for="seat1Model">Seat 1 ONNX 模型</label>
+              <select id="seat1Model"></select>
+            </div>
+          </div>
+
+          <!-- Search & Playback Settings -->
+          <div class="field-grid" style="grid-template-columns: 1fr 0.72fr 0.88fr;">
+            <div class="field-row">
+              <label for="mctsSims">MCTS Sims</label>
+              <select id="mctsSims">
+                <option value="0">0 (纯策略)</option>
+                <option value="32">32</option>
+                <option value="64">64</option>
+                <option value="128" selected>128</option>
+                <option value="160">160</option>
+                <option value="256">256</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="mctsDepth">Depth</label>
+              <input id="mctsDepth" type="number" min="1" max="32" value="12" />
+            </div>
+            <div class="field-row">
+              <label for="matchSeed">Seed</label>
+              <input id="matchSeed" type="number" placeholder="随机" />
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="slider-header">
+              <label for="stepDelay">AI 推演间隔 (Step Delay)</label>
+              <span class="slider-val" id="stepDelayVal">700ms</span>
+            </div>
+            <input id="stepDelay" type="range" min="150" max="2500" step="50" value="700" />
+          </div>
+
+          <label class="toggle-row" for="openHands">
+            <div>
+              <span>👁️ 明牌观战 (Open Hands)</span>
+              <small>观战时实时公开双方手牌信息</small>
+            </div>
+            <div class="switch">
+              <input id="openHands" type="checkbox" />
+              <span class="switch-track"></span>
+            </div>
+          </label>
+        </div>
+
+        <!-- Primary Action Buttons -->
+        <div class="actions-row">
+          <button type="button" class="btn btn-primary" id="startMatchBtn">🚀 开始新对局</button>
+          <button type="button" class="btn btn-secondary" id="swapRematchBtn" title="交换双方先后手并立即重开一局">🔁 交换先后手重赛</button>
+          <button type="button" class="btn btn-ghost" id="rematchBtn" title="原位重赛 (保持当前先后手)">🔄</button>
+        </div>
+      </section>
+
+      <!-- AI-vs-AI Live Playback Bar -->
+      <section class="playback-card" id="playbackBar">
+        <div class="status-line">
+          <span class="turn-badge" id="matchStatusBadge">未开始</span>
+          <span class="game-code-pill" id="gameCodeLabel">等待开局</span>
+        </div>
+        <div class="playback-btns">
+          <button type="button" class="btn btn-ghost" id="pauseResumeBtn" disabled>⏸ 暂停</button>
+          <button type="button" class="btn btn-ghost" id="stepBtn" disabled>⏭ 单步推进一步</button>
+        </div>
+      </section>
+
+      <!-- 🧠 V10 AI 脑内透视面板 -->
+      <section class="brain-card" id="brainPanel">
+        <div class="section-head">
+          <span class="section-title">🧠 V10 AI 脑内透视面板</span>
+          <span class="meta-pill" id="decisionMetaPill">待机中</span>
+        </div>
+
+        <!-- Dual-seat Win% Progress Bar -->
+        <div>
+          <div class="winbar-labels">
+            <div class="winbar-seat left">
+              <span class="winbar-name" id="winSeat0Name">Seat 0</span>
+              <span class="winbar-pct" id="winSeat0Pct">50.0%</span>
+            </div>
+            <div class="winbar-seat right">
+              <span class="winbar-pct" id="winSeat1Pct">50.0%</span>
+              <span class="winbar-name" id="winSeat1Name">Seat 1</span>
+            </div>
+          </div>
+          <div class="winbar-track" aria-label="实时双席位胜率条">
+            <div class="winbar-fill-0" id="winBarSeat0" style="width: 50%;"></div>
+            <div class="winbar-midline"></div>
+          </div>
+        </div>
+
+        <!-- Win Probability Sparkline -->
+        <div class="sparkline-wrap">
+          <div class="sparkline-head">
+            <span>Seat 0 胜率曲线 (Win%)</span>
+            <span id="sparkRangeLabel">0 步</span>
+          </div>
+          <svg id="winSparkline" viewBox="0 0 300 74" preserveAspectRatio="none" aria-label="胜率走势折线图">
+            <defs>
+              <linearGradient id="winAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#e2b659" stop-opacity="0.34" />
+                <stop offset="100%" stop-color="#e2b659" stop-opacity="0.02" />
+              </linearGradient>
+            </defs>
+            <line x1="0" y1="37" x2="300" y2="37" stroke="rgba(148,163,184,0.28)" stroke-width="1" stroke-dasharray="3 3" />
+            <text x="4" y="11" fill="#64748b" font-size="8" font-family="monospace">100%</text>
+            <text x="4" y="35" fill="#64748b" font-size="8" font-family="monospace">50%</text>
+            <text x="4" y="70" fill="#64748b" font-size="8" font-family="monospace">0%</text>
+            <path id="sparkArea" d="" fill="url(#winAreaGrad)" />
+            <polyline id="sparkLine" points="" fill="none" stroke="#f6d37b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+            <circle id="sparkDot" cx="0" cy="37" r="3.4" fill="#f6d37b" stroke="#070b12" stroke-width="1.5" style="display:none;" />
+            <text id="sparkEmptyText" x="150" y="40" text-anchor="middle" fill="#64748b" font-size="10">等待 V10 神经网络评估...</text>
+          </svg>
+        </div>
+
+        <!-- Latest Chosen Action -->
+        <div class="chosen-box" id="chosenActionBanner">
+          <div class="chosen-top">
+            <span class="chosen-actor" id="chosenActor">最新决策</span>
+            <span id="chosenValueText" style="font-family:var(--font-mono);">V = --</span>
+          </div>
+          <div class="chosen-desc" id="chosenDesc">开始对局后将实时展示 V10 思考过程</div>
+        </div>
+
+        <!-- Top-5 MCTS Candidate Actions -->
+        <div>
+          <div class="sub-label" style="margin-bottom:4px;">
+            <span>Top-5 MCTS 候选动作</span>
+            <span id="topActionsSims" style="font-family:var(--font-mono); font-weight:500; color:var(--text-muted);">--</span>
+          </div>
+          <table class="actions-table" aria-label="Top-5 MCTS 候选动作表">
+            <thead>
+              <tr>
+                <th style="width:45%;">动作</th>
+                <th class="num" style="width:19%;">Prior%</th>
+                <th class="num" style="width:19%;">MCTS%</th>
+                <th class="num" style="width:17%;">Q</th>
+              </tr>
+            </thead>
+            <tbody id="topActionsBody">
+              <tr><td colspan="4" class="table-empty">暂无 MCTS 候选搜索数据</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Compact Live Move Log -->
+        <div>
+          <div class="sub-label" style="margin-bottom:5px;">
+            <span>实时走子记录 (Recent Moves)</span>
+            <span id="moveCountLabel" style="font-family:var(--font-mono); font-weight:500; color:var(--text-muted);">0</span>
+          </div>
+          <div class="moves-list" id="recentMovesList">
+            <div class="table-empty" style="font-size:11px;">尚无走子记录</div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </aside>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const state = {
+    mode: "human-vs-ai",
+    decks: [],
+    models: [],
+    activeMatch: null,
+    paused: false,
+    mountedIframeUrl: "",
+    mountedGameCode: "",
+    sse: null,
+    sseConnected: false,
+    pollTimer: null,
+    reconnectTimer: null,
+    speedDebounce: null,
+    busy: false,
+    setupCollapsed: false,
+    sidebarCollapsed: false,
+    clientDistAvailable: true,
+    lastTelemetry: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  const el = {
+    appShell: $("appShell"),
+    phaseFrame: $("phaseFrame"),
+    stageEmpty: $("stageEmpty"),
+    emptyDeckCount: $("emptyDeckCount"),
+    emptyModelCount: $("emptyModelCount"),
+    quickStartBtn: $("quickStartBtn"),
+    toggleSidebarBtn: $("toggleSidebarBtn"),
+    sidebarCollapseInnerBtn: $("sidebarCollapseInnerBtn"),
+    reloadFrameBtn: $("reloadFrameBtn"),
+    openTabBtn: $("openTabBtn"),
+    collapsedWinPill: $("collapsedWinPill"),
+    collapsedStatText: $("collapsedStatText"),
+    miniPauseBtn: $("miniPauseBtn"),
+    miniStepBtn: $("miniStepBtn"),
+    connBadge: $("connBadge"),
+    connText: $("connText"),
+    modeTabs: $("modeTabs"),
+    toggleSetupBtn: $("toggleSetupBtn"),
+    setupBody: $("setupBody"),
+    seat0Deck: $("seat0Deck"),
+    seat1Deck: $("seat1Deck"),
+    seat0Kind: $("seat0Kind"),
+    seat1Kind: $("seat1Kind"),
+    seat0Model: $("seat0Model"),
+    seat1Model: $("seat1Model"),
+    seat0ModelRow: $("seat0ModelRow"),
+    seat1ModelRow: $("seat1ModelRow"),
+    seat0Tag: $("seat0Tag"),
+    seat1Tag: $("seat1Tag"),
+    mctsSims: $("mctsSims"),
+    mctsDepth: $("mctsDepth"),
+    matchSeed: $("matchSeed"),
+    stepDelay: $("stepDelay"),
+    stepDelayVal: $("stepDelayVal"),
+    openHands: $("openHands"),
+    startMatchBtn: $("startMatchBtn"),
+    swapRematchBtn: $("swapRematchBtn"),
+    rematchBtn: $("rematchBtn"),
+    matchStatusBadge: $("matchStatusBadge"),
+    gameCodeLabel: $("gameCodeLabel"),
+    pauseResumeBtn: $("pauseResumeBtn"),
+    stepBtn: $("stepBtn"),
+    decisionMetaPill: $("decisionMetaPill"),
+    winSeat0Name: $("winSeat0Name"),
+    winSeat1Name: $("winSeat1Name"),
+    winSeat0Pct: $("winSeat0Pct"),
+    winSeat1Pct: $("winSeat1Pct"),
+    winBarSeat0: $("winBarSeat0"),
+    sparkRangeLabel: $("sparkRangeLabel"),
+    sparkArea: $("sparkArea"),
+    sparkLine: $("sparkLine"),
+    sparkDot: $("sparkDot"),
+    sparkEmptyText: $("sparkEmptyText"),
+    chosenActor: $("chosenActor"),
+    chosenValueText: $("chosenValueText"),
+    chosenDesc: $("chosenDesc"),
+    topActionsSims: $("topActionsSims"),
+    topActionsBody: $("topActionsBody"),
+    moveCountLabel: $("moveCountLabel"),
+    recentMovesList: $("recentMovesList"),
+    toast: $("toast"),
+  };
+
+  let toastTimer = null;
+  function showToast(msg, isError = false) {
+    el.toast.textContent = String(msg || "");
+    el.toast.classList.toggle("error", Boolean(isError));
+    el.toast.classList.add("show");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.toast.classList.remove("show");
+    }, isError ? 4200 : 2400);
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function clamp01(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0.5;
+    return Math.max(0, Math.min(1, n));
+  }
+
+  function formatPct(p) {
+    const n = Number(p);
+    if (!Number.isFinite(n)) return "--";
+    const pct = clamp01(n) * 100;
+    return pct >= 99.95 ? "100%" : pct.toFixed(1) + "%";
+  }
+
+  function isV10Kind(kind) {
+    return kind === "v10_mcts" || kind === "v10_searchless";
+  }
+
+  function kindShortLabel(kind) {
+    switch (kind) {
+      case "human": return "Human";
+      case "v10_mcts": return "V10 MCTS";
+      case "v10_searchless": return "V10 Fast";
+      case "phase_ai:very_hard": return "PhaseAI VH";
+      case "phase_ai:hard": return "PhaseAI Hard";
+      case "phase_ai:medium": return "PhaseAI Med";
+      case "phase_ai:easy": return "PhaseAI Easy";
+      default: return kind || "--";
+    }
+  }
+
+  function syncSeatVisibility() {
+    const k0 = el.seat0Kind.value;
+    const k1 = el.seat1Kind.value;
+    el.seat0Tag.textContent = kindShortLabel(k0);
+    el.seat1Tag.textContent = kindShortLabel(k1);
+    el.seat0ModelRow.classList.toggle("hidden", !isV10Kind(k0));
+    el.seat1ModelRow.classList.toggle("hidden", !isV10Kind(k1));
+  }
+
+  function setMode(mode, { applyDefaults = true } = {}) {
+    const m = mode === "ai-vs-ai" ? "ai-vs-ai" : "human-vs-ai";
+    state.mode = m;
+    for (const btn of el.modeTabs.querySelectorAll(".mode-tab")) {
+      const active = btn.dataset.mode === m;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    if (applyDefaults) {
+      if (m === "human-vs-ai") {
+        if (el.seat0Kind.value !== "human" && el.seat1Kind.value !== "human") {
+          el.seat0Kind.value = "human";
+        }
+        if (el.seat0Kind.value === "human" && el.seat1Kind.value === "human") {
+          el.seat1Kind.value = state.models.length > 0 ? "v10_mcts" : "phase_ai:very_hard";
+        }
+        el.openHands.checked = false;
+      } else {
+        if (el.seat0Kind.value === "human") {
+          el.seat0Kind.value = state.models.length > 0 ? "v10_mcts" : "phase_ai:very_hard";
+        }
+        if (el.seat1Kind.value === "human") {
+          el.seat1Kind.value = "phase_ai:very_hard";
+        }
+        el.openHands.checked = true;
+      }
+      syncSeatVisibility();
+    }
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    state.sidebarCollapsed = Boolean(collapsed);
+    el.appShell.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    el.toggleSidebarBtn.textContent = state.sidebarCollapsed ? "⇤ 展开面板" : "⇥ 控制台";
+  }
+
+  function setSetupCollapsed(collapsed) {
+    state.setupCollapsed = Boolean(collapsed);
+    el.setupBody.classList.toggle("collapsed", state.setupCollapsed);
+    el.toggleSetupBtn.textContent = state.setupCollapsed ? "展开 ▾" : "收起 ▴";
+  }
+
+  function setConnStatus(status) {
+    el.connBadge.classList.remove("sse", "poll", "offline");
+    if (status === "sse") {
+      el.connBadge.classList.add("sse");
+      el.connText.textContent = "SSE 实时";
+    } else if (status === "poll") {
+      el.connBadge.classList.add("poll");
+      el.connText.textContent = "轮询同步";
+    } else {
+      el.connBadge.classList.add("offline");
+      el.connText.textContent = "等待服务";
+    }
+  }
+
+  function populateSelect(selectEl, items, { getVal, getLabel, preferred = "", fallbackIdx = 0 }) {
+    const prev = selectEl.value;
+    selectEl.innerHTML = "";
+    if (!items || items.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "(暂无可选项)";
+      selectEl.appendChild(opt);
+      return;
+    }
+    items.forEach((item) => {
+      const opt = document.createElement("option");
+      opt.value = getVal(item);
+      opt.textContent = getLabel(item);
+      selectEl.appendChild(opt);
+    });
+    const values = items.map(getVal);
+    if (preferred && values.includes(preferred)) {
+      selectEl.value = preferred;
+    } else if (prev && values.includes(prev)) {
+      selectEl.value = prev;
+    } else if (items[fallbackIdx]) {
+      selectEl.value = getVal(items[fallbackIdx]);
+    }
+  }
+
+  function mountIframe(url, gameCode, forceReload = false) {
+    if (!url) return;
+    el.collapsedWinPill.classList.add("has-match");
+    el.miniPauseBtn.classList.add("has-match");
+    el.miniStepBtn.classList.add("has-match");
+    if (!state.clientDistAvailable) {
+      el.stageEmpty.classList.remove("hidden");
+      const p = el.stageEmpty.querySelector("p");
+      if (p) {
+        p.innerHTML = "对局 <strong>" + escapeHtml(gameCode || "ACTIVE") + "</strong> 已在后台运行（右侧实时更新 V10 脑内透视与胜率曲线）。检测到 <code>.runtime/phase/client/dist</code> 尚未编译，运行 <code>mtg-alphazero phase-play --auto-build-ui</code> 即可在此处加载官方 phase.rs 对战桌面。";
+      }
+      return;
+    }
+    el.stageEmpty.classList.add("hidden");
+    const changed = url !== state.mountedIframeUrl || (gameCode && gameCode !== state.mountedGameCode);
+    if (changed || forceReload) {
+      state.mountedIframeUrl = url;
+      state.mountedGameCode = gameCode || state.mountedGameCode;
+      if (forceReload) {
+        const sep = url.includes("?") ? "&" : "?";
+        el.phaseFrame.src = `${url}${sep}_r=${Date.now()}`;
+      } else {
+        el.phaseFrame.src = url;
+      }
+    }
+  }
+
+  function updatePlaybackControls() {
+    const m = state.activeMatch;
+    const hasMatch = Boolean(m && m.game_code);
+    el.pauseResumeBtn.disabled = !hasMatch || Boolean(m && m.game_over);
+    el.stepBtn.disabled = !hasMatch || Boolean(m && m.game_over);
+    el.miniPauseBtn.disabled = el.pauseResumeBtn.disabled;
+    el.miniStepBtn.disabled = el.stepBtn.disabled;
+    el.swapRematchBtn.disabled = state.busy;
+    el.rematchBtn.disabled = state.busy;
+
+    if (state.paused) {
+      el.pauseResumeBtn.textContent = "▶ 继续";
+      el.miniPauseBtn.textContent = "▶";
+    } else {
+      el.pauseResumeBtn.textContent = "⏸ 暂停";
+      el.miniPauseBtn.textContent = "⏸";
+    }
+
+    const t = state.lastTelemetry;
+    const turn = t && typeof t.turn === "number" ? t.turn : 0;
+    const gameOver = Boolean((t && t.game_over) || (m && m.game_over));
+    const winner = (t && t.winner != null) ? t.winner : (m ? m.winner : null);
+
+    el.matchStatusBadge.classList.remove("paused", "gameover");
+    if (!hasMatch) {
+      el.matchStatusBadge.textContent = "未开始";
+      el.gameCodeLabel.textContent = "等待开局";
+    } else if (gameOver) {
+      el.matchStatusBadge.classList.add("gameover");
+      let winLabel = "";
+      if (winner === 0 || winner === "0") {
+        winLabel = (t && t.seat0_name) || (m && m.seat0_name) || "Seat 0";
+      } else if (winner === 1 || winner === "1") {
+        winLabel = (t && t.seat1_name) || (m && m.seat1_name) || "Seat 1";
+      } else if (winner != null && winner !== "") {
+        winLabel = String(winner);
+      }
+      const winTxt = winLabel ? `🏆 ${winLabel}` : "已结束";
+      el.matchStatusBadge.textContent = `Turn ${turn} · ${winTxt}`;
+      el.gameCodeLabel.textContent = `房间 ${m.game_code}`;
+    } else if (state.paused) {
+      el.matchStatusBadge.classList.add("paused");
+      el.matchStatusBadge.textContent = `Turn ${turn} · 已暂停`;
+      el.gameCodeLabel.textContent = `房间 ${m.game_code}`;
+    } else {
+      el.matchStatusBadge.textContent = `Turn ${turn} · 对局中`;
+      el.gameCodeLabel.textContent = `房间 ${m.game_code}`;
+    }
+  }
+
+  function renderSparkline(history) {
+    const pts = Array.isArray(history)
+      ? history
+          .map((h) => ({
+            step: Number(h.step ?? 0),
+            turn: Number(h.turn ?? 0),
+            p: clamp01(h.seat0_win_prob),
+          }))
+          .filter((h) => Number.isFinite(h.p))
+      : [];
+
+    el.sparkRangeLabel.textContent = `${pts.length} 步`;
+
+    if (pts.length === 0) {
+      el.sparkLine.setAttribute("points", "");
+      el.sparkArea.setAttribute("d", "");
+      el.sparkDot.style.display = "none";
+      el.sparkEmptyText.style.display = "block";
+      return;
+    }
+
+    el.sparkEmptyText.style.display = "none";
+    const W = 300;
+    const H = 74;
+    const padX = 4;
+    const padY = 6;
+    const usableW = W - padX * 2;
+    const usableH = H - padY * 2;
+
+    const coords = [];
+    if (pts.length === 1) {
+      const y = padY + (1 - pts[0].p) * usableH;
+      coords.push([padX, y], [W - padX, y]);
+    } else {
+      for (let i = 0; i < pts.length; i++) {
+        const x = padX + (i / (pts.length - 1)) * usableW;
+        const y = padY + (1 - pts[i].p) * usableH;
+        coords.push([x, y]);
+      }
+    }
+
+    const polyStr = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    el.sparkLine.setAttribute("points", polyStr);
+
+    const firstX = coords[0][0].toFixed(1);
+    const last = coords[coords.length - 1];
+    const areaD = `M ${firstX},${H - 2} ` +
+      coords.map(([x, y]) => `L ${x.toFixed(1)},${y.toFixed(1)}`).join(" ") +
+      ` L ${last[0].toFixed(1)},${H - 2} Z`;
+    el.sparkArea.setAttribute("d", areaD);
+
+    el.sparkDot.setAttribute("cx", last[0].toFixed(1));
+    el.sparkDot.setAttribute("cy", last[1].toFixed(1));
+    el.sparkDot.style.display = "block";
+  }
+
+  function formatQCell(qVal, hasNegative) {
+    const q = Number(qVal);
+    if (!Number.isFinite(q)) return { text: "--", cls: "q-mid" };
+    if (hasNegative) {
+      const cls = q >= 0.08 ? "q-pos" : q <= -0.08 ? "q-neg" : "q-mid";
+      return { text: (q >= 0 ? "+" : "") + q.toFixed(3), cls };
+    }
+    const cls = q >= 0.56 ? "q-pos" : q <= 0.44 ? "q-neg" : "q-mid";
+    return { text: q.toFixed(3), cls };
+  }
+
+  function normalizeDecision(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    return {
+      seq: raw.seq,
+      game_code: raw.game_code,
+      seat: raw.seat ?? 0,
+      actor_name: raw.actor_name || raw.player_name || `Seat ${raw.seat ?? 0}`,
+      turn: raw.turn,
+      phase: raw.phase || "",
+      surface: raw.surface || "decision",
+      value: raw.value,
+      seat_win_probs: Array.isArray(raw.seat_win_probs) ? raw.seat_win_probs : null,
+      sims_done: raw.sims_done,
+      chosen_desc: raw.chosen_desc || "",
+      top_actions: Array.isArray(raw.top_actions) ? raw.top_actions : [],
+    };
+  }
+
+  function ensureTelemetryState() {
+    if (!state.lastTelemetry || typeof state.lastTelemetry !== "object") {
+      state.lastTelemetry = {
+        match_id: "",
+        turn: 0,
+        game_over: false,
+        winner: null,
+        seat0_name: "Seat 0",
+        seat1_name: "Seat 1",
+        win_history: [],
+        latest_decision: null,
+        recent_moves: [],
+      };
+    }
+    return state.lastTelemetry;
+  }
+
+  function decisionToHistoryPoint(dec, idx) {
+    const p0 = (dec.seat_win_probs && dec.seat_win_probs.length >= 2 && Number.isFinite(Number(dec.seat_win_probs[0])))
+      ? clamp01(dec.seat_win_probs[0])
+      : clamp01(dec.seat === 0 ? dec.value : (1 - Number(dec.value ?? 0.5)));
+    return {
+      step: Number(dec.seq ?? (idx + 1)),
+      turn: Number(dec.turn ?? 0),
+      seat0_win_prob: p0,
+    };
+  }
+
+  function decisionToMoveRow(dec) {
+    const val = (dec.seat_win_probs && dec.seat_win_probs.length > (dec.seat ?? 0))
+      ? dec.seat_win_probs[dec.seat ?? 0]
+      : dec.value;
+    return {
+      turn: Number(dec.turn ?? 0),
+      actor: dec.actor_name || dec.player_name || `Seat ${dec.seat ?? 0}`,
+      desc: dec.chosen_desc || "(Pass)",
+      value: val,
+    };
+  }
+
+  function applyStatusUpdate(st) {
+    if (!st || typeof st !== "object") return;
+    const prevCode = state.activeMatch ? state.activeMatch.game_code : "";
+    const nextCode = st.game_code || prevCode;
+    state.activeMatch = {
+      ...(state.activeMatch || {}),
+      ...st,
+      game_code: nextCode,
+    };
+    if (typeof st.paused === "boolean") state.paused = st.paused;
+    if (typeof st.open_hands === "boolean") el.openHands.checked = st.open_hands;
+    if (typeof st.step_delay_ms === "number") {
+      el.stepDelay.value = String(st.step_delay_ms);
+      el.stepDelayVal.textContent = `${st.step_delay_ms}ms`;
+    }
+    const tel = ensureTelemetryState();
+    if (nextCode && tel.match_id && tel.match_id !== nextCode) {
+      tel.win_history = [];
+      tel.recent_moves = [];
+      tel.latest_decision = null;
+    }
+    if (nextCode) tel.match_id = nextCode;
+    if (typeof st.turn === "number") tel.turn = st.turn;
+    if (typeof st.game_over === "boolean") tel.game_over = st.game_over;
+    if (st.winner_name !== undefined && st.winner_name !== null) tel.winner = st.winner_name;
+    else if (st.winner !== undefined) tel.winner = st.winner;
+    if (st.seat0_name) tel.seat0_name = st.seat0_name;
+    if (st.seat1_name) tel.seat1_name = st.seat1_name;
+    if (typeof st.seat0_life === "number") tel.seat0_life = st.seat0_life;
+    if (typeof st.seat1_life === "number") tel.seat1_life = st.seat1_life;
+    renderTelemetry(tel);
+  }
+
+  function ingestTelemetryPayload(raw, eventName = "") {
+    if (!raw || typeof raw !== "object") return;
+
+    if (eventName === "match_created") {
+      state.lastTelemetry = null;
+      if (raw.status) applyStatusUpdate(raw.status);
+      if (raw.iframe_url) {
+        if (state.activeMatch) state.activeMatch.iframe_url = raw.iframe_url;
+        mountIframe(raw.iframe_url, raw.game_code, true);
+      }
+      return;
+    }
+
+    if (eventName === "status") {
+      applyStatusUpdate(raw);
+      return;
+    }
+
+    if (eventName === "game_over") {
+      const tel = ensureTelemetryState();
+      tel.game_over = true;
+      if (raw.winner_name != null) tel.winner = raw.winner_name;
+      else if (raw.winner != null) tel.winner = raw.winner;
+      if (state.activeMatch) {
+        state.activeMatch.game_over = true;
+        state.activeMatch.winner = tel.winner;
+      }
+      renderTelemetry(tel);
+      return;
+    }
+
+    // Rust server.rs TelemetryResponse / snapshot: {game_code, status, latest, history}
+    if ("history" in raw || "status" in raw || "latest" in raw) {
+      const st = raw.status && typeof raw.status === "object" ? raw.status : null;
+      if (st) {
+        state.activeMatch = { ...(state.activeMatch || {}), ...st };
+        if (typeof st.paused === "boolean") state.paused = st.paused;
+      }
+      const histRaw = Array.isArray(raw.history) ? raw.history : [];
+      const normHist = histRaw.map(normalizeDecision).filter(Boolean);
+      const latestDec = normalizeDecision(raw.latest || (normHist.length > 0 ? normHist[normHist.length - 1] : null));
+      const normalized = {
+        match_id: raw.game_code || (st && st.game_code) || "",
+        turn: (st && typeof st.turn === "number") ? st.turn : (latestDec && typeof latestDec.turn === "number" ? latestDec.turn : 0),
+        game_over: Boolean(st && st.game_over),
+        winner: st ? (st.winner_name ?? st.winner ?? null) : null,
+        seat0_name: (st && st.seat0_name) || (state.activeMatch && state.activeMatch.seat0_name) || "Seat 0",
+        seat1_name: (st && st.seat1_name) || (state.activeMatch && state.activeMatch.seat1_name) || "Seat 1",
+        seat0_life: st && typeof st.seat0_life === "number" ? st.seat0_life : undefined,
+        seat1_life: st && typeof st.seat1_life === "number" ? st.seat1_life : undefined,
+        win_history: normHist.map(decisionToHistoryPoint),
+        latest_decision: latestDec,
+        recent_moves: normHist.map(decisionToMoveRow),
+      };
+      renderTelemetry(normalized);
+      return;
+    }
+
+    // Incremental single AiDecisionTelemetry SSE event
+    if (("chosen_desc" in raw || "top_actions" in raw) && !("win_history" in raw) && !("latest_decision" in raw)) {
+      const dec = normalizeDecision(raw);
+      if (!dec) return;
+      const tel = ensureTelemetryState();
+      if (dec.game_code && tel.match_id && tel.match_id !== dec.game_code) {
+        tel.win_history = [];
+        tel.recent_moves = [];
+      }
+      if (dec.game_code) tel.match_id = dec.game_code;
+      if (typeof dec.turn === "number") tel.turn = dec.turn;
+      tel.latest_decision = dec;
+      const pt = decisionToHistoryPoint(dec, tel.win_history.length);
+      const lastPt = tel.win_history[tel.win_history.length - 1];
+      if (!lastPt || lastPt.step !== pt.step) {
+        tel.win_history.push(pt);
+        if (tel.win_history.length > 160) tel.win_history.shift();
+        tel.recent_moves.push(decisionToMoveRow(dec));
+        if (tel.recent_moves.length > 60) tel.recent_moves.shift();
+      }
+      renderTelemetry(tel);
+      return;
+    }
+
+    // Canonical Telemetry payload: {match_id, turn, game_over, winner, seat0_name, seat1_name, win_history, latest_decision, recent_moves}
+    renderTelemetry(raw);
+  }
+
+  function renderTelemetry(data) {
+    if (!data || typeof data !== "object") return;
+    state.lastTelemetry = data;
+
+    if (state.activeMatch) {
+      if (typeof data.game_over === "boolean") state.activeMatch.game_over = data.game_over;
+      if (data.winner !== undefined) state.activeMatch.winner = data.winner;
+    }
+
+    const s0Base = data.seat0_name || (state.activeMatch && state.activeMatch.seat0_name) || "Seat 0";
+    const s1Base = data.seat1_name || (state.activeMatch && state.activeMatch.seat1_name) || "Seat 1";
+    const s0Life = typeof data.seat0_life === "number" ? data.seat0_life : (state.activeMatch && typeof state.activeMatch.seat0_life === "number" ? state.activeMatch.seat0_life : null);
+    const s1Life = typeof data.seat1_life === "number" ? data.seat1_life : (state.activeMatch && typeof state.activeMatch.seat1_life === "number" ? state.activeMatch.seat1_life : null);
+    el.winSeat0Name.textContent = s0Life !== null ? `${s0Base} (${s0Life}❤)` : s0Base;
+    el.winSeat1Name.textContent = s1Life !== null ? `${s1Base} (${s1Life}❤)` : s1Base;
+
+    const history = Array.isArray(data.win_history) ? data.win_history : [];
+    const dec = normalizeDecision(data.latest_decision);
+
+    let seat0Prob = 0.5;
+    if (dec && Array.isArray(dec.seat_win_probs) && dec.seat_win_probs.length >= 2 && Number.isFinite(Number(dec.seat_win_probs[0]))) {
+      seat0Prob = clamp01(dec.seat_win_probs[0]);
+    } else if (history.length > 0 && Number.isFinite(Number(history[history.length - 1].seat0_win_prob))) {
+      seat0Prob = clamp01(history[history.length - 1].seat0_win_prob);
+    }
+    const seat1Prob = 1 - seat0Prob;
+    el.winSeat0Pct.textContent = formatPct(seat0Prob);
+    el.winSeat1Pct.textContent = formatPct(seat1Prob);
+    el.winBarSeat0.style.width = `${(seat0Prob * 100).toFixed(1)}%`;
+
+    const turnNum = typeof data.turn === "number" ? data.turn : (dec && typeof dec.turn === "number" ? dec.turn : 0);
+    el.collapsedStatText.textContent = `T${turnNum} · ${(seat0Prob * 100).toFixed(0)}% / ${(seat1Prob * 100).toFixed(0)}%`;
+
+    renderSparkline(history);
+
+    if (dec) {
+      const surface = dec.surface || "decision";
+      const sims = typeof dec.sims_done === "number" ? `${dec.sims_done} sims` : "searchless";
+      el.decisionMetaPill.textContent = `${surface} · ${sims}`;
+      el.chosenActor.textContent = `T${dec.turn ?? turnNum} · ${dec.actor_name || `Seat ${dec.seat ?? 0}`}`;
+      const valNum = Number(dec.value);
+      el.chosenValueText.textContent = Number.isFinite(valNum) ? `V = ${valNum.toFixed(3)}` : "V = --";
+      el.chosenDesc.textContent = dec.chosen_desc || "(Pass / 无描述)";
+      el.topActionsSims.textContent = sims;
+
+      const actions = Array.isArray(dec.top_actions) ? dec.top_actions.slice(0, 5) : [];
+      if (actions.length === 0) {
+        el.topActionsBody.innerHTML = '<tr><td colspan="4" class="table-empty">当前决策无候选列表</td></tr>';
+      } else {
+        const hasNegQ = actions.some((a) => Number(a.q_value) < 0);
+        el.topActionsBody.innerHTML = actions.map((a) => {
+          const prior = clamp01(a.prior_prob ?? 0);
+          const mcts = clamp01(a.mcts_prob ?? a.prior_prob ?? 0);
+          const qObj = formatQCell(a.q_value, hasNegQ);
+          const chosen = Boolean(a.chosen);
+          const descSafe = escapeHtml(a.desc || "Action");
+          return `<tr class="${chosen ? "chosen-row" : ""}">
+            <td title="${descSafe}">
+              <div class="act-desc">${chosen ? '<span class="act-star">★</span>' : ""}<span>${descSafe}</span></div>
+            </td>
+            <td class="num">
+              <div class="bar-cell">
+                <span>${formatPct(prior)}</span>
+                <div class="mini-bar-bg"><div class="mini-bar-fill prior" style="width:${(prior * 100).toFixed(1)}%"></div></div>
+              </div>
+            </td>
+            <td class="num">
+              <div class="bar-cell">
+                <span>${formatPct(mcts)}</span>
+                <div class="mini-bar-bg"><div class="mini-bar-fill mcts" style="width:${(mcts * 100).toFixed(1)}%"></div></div>
+              </div>
+            </td>
+            <td class="num ${qObj.cls}">${qObj.text}</td>
+          </tr>`;
+        }).join("");
+      }
+    } else {
+      el.decisionMetaPill.textContent = state.activeMatch ? "等待决策" : "待机中";
+    }
+
+    const moves = Array.isArray(data.recent_moves) ? data.recent_moves : [];
+    el.moveCountLabel.textContent = String(moves.length);
+    if (moves.length === 0) {
+      el.recentMovesList.innerHTML = '<div class="table-empty" style="font-size:11px;">尚无走子记录</div>';
+    } else {
+      const reversed = moves.slice(-30).reverse();
+      el.recentMovesList.innerHTML = reversed.map((mv) => {
+        const tTag = `T${mv.turn ?? 0}`;
+        const actor = escapeHtml(mv.actor || "?");
+        const desc = escapeHtml(mv.desc || "");
+        const vNum = Number(mv.value);
+        const vTxt = Number.isFinite(vNum) ? (vNum >= 0 && vNum <= 1 ? `${(vNum * 100).toFixed(0)}%` : vNum.toFixed(2)) : "";
+        return `<div class="move-item" title="${actor}: ${desc}">
+          <span class="move-turn">${tTag}</span>
+          <span class="move-main"><span class="move-actor">${actor}</span>${desc}</span>
+          <span class="move-val">${vTxt}</span>
+        </div>`;
+      }).join("");
+    }
+
+    updatePlaybackControls();
+  }
+
+  async function apiJson(url, options = {}) {
+    const resp = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const text = await resp.text();
+    let payload = {};
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch (_) {
+        payload = { error: text };
+      }
+    }
+    if (!resp.ok) {
+      throw new Error(payload.error || payload.message || `HTTP ${resp.status}`);
+    }
+    return payload;
+  }
+
+  async function refreshInfo({ mountIfActive = true } = {}) {
+    try {
+      const info = await apiJson("/az/api/info", { method: "GET" });
+      state.clientDistAvailable = info.client_dist_available !== false;
+      const rawDecks = Array.isArray(info.decks) ? info.decks : [];
+      state.decks = rawDecks
+        .map((d) => (typeof d === "string" ? d : (d && (d.name || d.path)) || ""))
+        .filter(Boolean);
+      state.models = Array.isArray(info.models) ? info.models : [];
+
+      el.emptyDeckCount.textContent = String(state.decks.length);
+      el.emptyModelCount.textContent = String(state.models.length);
+
+      const m = info.active_match || null;
+      const defs = info.defaults && typeof info.defaults === "object" ? info.defaults : {};
+      const defDeck0 = (m && m.seat0_deck) || defs.deck_a || (state.decks.includes("RedDeckWins") ? "RedDeckWins" : (state.decks[0] || ""));
+      const defDeck1 = (m && m.seat1_deck) || defs.deck_b || (state.decks.includes("IzzetPhoenix") ? "IzzetPhoenix" : (state.decks[1] || state.decks[0] || ""));
+
+      populateSelect(el.seat0Deck, state.decks, {
+        getVal: (d) => String(d),
+        getLabel: (d) => String(d),
+        preferred: defDeck0,
+        fallbackIdx: 0,
+      });
+      populateSelect(el.seat1Deck, state.decks, {
+        getVal: (d) => String(d),
+        getLabel: (d) => String(d),
+        preferred: defDeck1,
+        fallbackIdx: state.decks.length > 1 ? 1 : 0,
+      });
+
+      const defModel0 = (m && m.seat0_model) || defs.model_a || (state.models[0] ? state.models[0].path : "");
+      const defModel1 = (m && m.seat1_model) || defs.model_b || (state.models[0] ? state.models[0].path : "");
+
+      populateSelect(el.seat0Model, state.models, {
+        getVal: (x) => String(x.path || x.name || ""),
+        getLabel: (x) => String(x.label || x.name || x.path || ""),
+        preferred: defModel0,
+        fallbackIdx: 0,
+      });
+      populateSelect(el.seat1Model, state.models, {
+        getVal: (x) => String(x.path || x.name || ""),
+        getLabel: (x) => String(x.label || x.name || x.path || ""),
+        preferred: defModel1,
+        fallbackIdx: 0,
+      });
+
+      if (state.models.length === 0 && !m) {
+        if (isV10Kind(el.seat1Kind.value)) el.seat1Kind.value = "phase_ai:very_hard";
+      }
+
+      if (!m && defs) {
+        if (defs.mode) setMode(defs.mode, { applyDefaults: true });
+        if (typeof defs.mcts_sims === "number" && [...el.mctsSims.options].some((o) => Number(o.value) === defs.mcts_sims)) {
+          el.mctsSims.value = String(defs.mcts_sims);
+        }
+        if (typeof defs.mcts_depth === "number") el.mctsDepth.value = String(defs.mcts_depth);
+        if (typeof defs.step_delay_ms === "number") {
+          el.stepDelay.value = String(defs.step_delay_ms);
+          el.stepDelayVal.textContent = `${defs.step_delay_ms}ms`;
+        }
+        if (typeof defs.open_hands === "boolean") el.openHands.checked = defs.open_hands;
+      }
+
+      if (m) {
+        const activeIframeUrl = m.iframe_url || info.active_iframe_url || "";
+        state.activeMatch = { ...m, iframe_url: activeIframeUrl };
+        state.paused = Boolean(m.paused);
+        if (m.mode) setMode(m.mode, { applyDefaults: false });
+        if (m.seat0_kind) el.seat0Kind.value = m.seat0_kind;
+        if (m.seat1_kind) el.seat1Kind.value = m.seat1_kind;
+        if (typeof m.mcts_sims === "number" && [...el.mctsSims.options].some((o) => Number(o.value) === m.mcts_sims)) {
+          el.mctsSims.value = String(m.mcts_sims);
+        }
+        if (typeof m.mcts_depth === "number") el.mctsDepth.value = String(m.mcts_depth);
+        if (typeof m.step_delay_ms === "number") {
+          el.stepDelay.value = String(m.step_delay_ms);
+          el.stepDelayVal.textContent = `${m.step_delay_ms}ms`;
+        }
+        if (typeof m.open_hands === "boolean") {
+          el.openHands.checked = m.open_hands;
+        }
+        if (mountIfActive && activeIframeUrl && info.client_dist_available !== false) {
+          mountIframe(activeIframeUrl, m.game_code, false);
+        }
+      }
+
+      syncSeatVisibility();
+      updatePlaybackControls();
+    } catch (err) {
+      setConnStatus("offline");
+      showToast(`无法读取 /az/api/info: ${err.message}`, true);
+    }
+  }
+
+  async function startNewMatch() {
+    if (state.busy) return;
+    state.busy = true;
+    el.startMatchBtn.disabled = true;
+    el.quickStartBtn.disabled = true;
+    el.startMatchBtn.textContent = "⏳ 启动中...";
+
+    try {
+      const seedRaw = el.matchSeed.value.trim();
+      const seed = seedRaw !== "" && Number.isFinite(Number(seedRaw))
+        ? Math.trunc(Number(seedRaw))
+        : Math.floor(Math.random() * 2147483647);
+
+      const body = {
+        mode: state.mode,
+        seat0_kind: el.seat0Kind.value,
+        seat1_kind: el.seat1Kind.value,
+        seat0_deck: el.seat0Deck.value,
+        seat1_deck: el.seat1Deck.value,
+        seat0_model: isV10Kind(el.seat0Kind.value) ? (el.seat0Model.value || null) : null,
+        seat1_model: isV10Kind(el.seat1Kind.value) ? (el.seat1Model.value || null) : null,
+        mcts_sims: parseInt(el.mctsSims.value, 10) || 0,
+        mcts_depth: Math.max(1, parseInt(el.mctsDepth.value, 10) || 12),
+        step_delay_ms: parseInt(el.stepDelay.value, 10) || 700,
+        open_hands: Boolean(el.openHands.checked),
+        seed,
+      };
+
+      const res = await apiJson("/az/api/match", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+
+      state.paused = false;
+      state.lastTelemetry = null;
+      const statusObj = res.status && typeof res.status === "object" ? res.status : {};
+      state.activeMatch = {
+        ...(state.activeMatch || {}),
+        ...statusObj,
+        game_code: res.game_code || statusObj.game_code || "",
+        iframe_url: res.iframe_url || "",
+        mode: body.mode,
+        seat0_deck: body.seat0_deck,
+        seat1_deck: body.seat1_deck,
+        open_hands: body.open_hands,
+        step_delay_ms: body.step_delay_ms,
+        paused: false,
+        game_over: false,
+        winner: null,
+      };
+
+      if (res.iframe_url) {
+        mountIframe(res.iframe_url, res.game_code, true);
+      }
+      showToast(`已启动新对局 (${res.game_code || "OK"})`);
+      await refreshInfo({ mountIfActive: true });
+      await pollTelemetryOnce();
+    } catch (err) {
+      showToast(`启动对局失败: ${err.message}`, true);
+    } finally {
+      state.busy = false;
+      el.startMatchBtn.disabled = false;
+      el.quickStartBtn.disabled = false;
+      el.startMatchBtn.textContent = "🚀 开始新对局";
+      updatePlaybackControls();
+    }
+  }
+
+  async function sendControl(payload, { silent = false } = {}) {
+    try {
+      const reqBody = {
+        ...(state.activeMatch && state.activeMatch.game_code ? { game_code: state.activeMatch.game_code } : {}),
+        ...payload,
+      };
+      const res = await apiJson("/az/api/control", {
+        method: "POST",
+        body: JSON.stringify(reqBody),
+      });
+
+      if (payload.action === "pause") state.paused = true;
+      if (payload.action === "resume") state.paused = false;
+      if (res && res.status && typeof res.status === "object") {
+        applyStatusUpdate(res.status);
+      }
+      if (payload.action === "swap_rematch" || payload.action === "rematch") {
+        state.paused = false;
+        state.lastTelemetry = null;
+        if (payload.action === "swap_rematch") {
+          const d0 = el.seat0Deck.value;
+          const k0 = el.seat0Kind.value;
+          const m0 = el.seat0Model.value;
+          el.seat0Deck.value = el.seat1Deck.value;
+          el.seat1Deck.value = d0;
+          el.seat0Kind.value = el.seat1Kind.value;
+          el.seat1Kind.value = k0;
+          el.seat0Model.value = el.seat1Model.value;
+          el.seat1Model.value = m0;
+          syncSeatVisibility();
+        }
+        if (res && res.iframe_url) {
+          mountIframe(res.iframe_url, res.game_code, true);
+        }
+        await refreshInfo({ mountIfActive: true });
+        await pollTelemetryOnce();
+        if (!silent) {
+          showToast(payload.action === "swap_rematch" ? "已交换先后手并重新开局" : "已原位重赛");
+        }
+      } else if (!silent) {
+        if (payload.action === "pause") showToast("已暂停推演");
+        else if (payload.action === "resume") showToast("已继续推演");
+        else if (payload.action === "step") showToast("已单步推进");
+      }
+
+      updatePlaybackControls();
+      return res;
+    } catch (err) {
+      if (!silent) showToast(`控制指令失败: ${err.message}`, true);
+      return null;
+    }
+  }
+
+  async function pollTelemetryOnce() {
+    try {
+      const data = await apiJson("/az/api/telemetry", { method: "GET" });
+      ingestTelemetryPayload(data, "telemetry");
+      if (!state.sseConnected) setConnStatus("poll");
+    } catch (_) {
+      if (!state.sseConnected) setConnStatus("offline");
+    }
+  }
+
+  function startFallbackPolling() {
+    if (state.pollTimer) return;
+    state.pollTimer = setInterval(pollTelemetryOnce, 800);
+  }
+
+  function stopFallbackPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function handleSsePayload(raw, eventName = "") {
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw);
+      ingestTelemetryPayload(parsed, eventName);
+    } catch (_) {
+      // ignore heartbeat / non-JSON comment payloads
+    }
+  }
+
+  function connectSse() {
+    if (state.sse) {
+      try { state.sse.close(); } catch (_) {}
+      state.sse = null;
+    }
+    if (typeof EventSource === "undefined") {
+      setConnStatus("poll");
+      startFallbackPolling();
+      return;
+    }
+    try {
+      const es = new EventSource("/az/api/events");
+      state.sse = es;
+      es.onopen = () => {
+        state.sseConnected = true;
+        setConnStatus("sse");
+        stopFallbackPolling();
+      };
+      es.onmessage = (ev) => handleSsePayload(ev.data, "");
+      es.addEventListener("snapshot", (ev) => handleSsePayload(ev.data, "snapshot"));
+      es.addEventListener("telemetry", (ev) => handleSsePayload(ev.data, "telemetry"));
+      es.addEventListener("status", (ev) => handleSsePayload(ev.data, "status"));
+      es.addEventListener("match_created", (ev) => handleSsePayload(ev.data, "match_created"));
+      es.addEventListener("game_over", (ev) => handleSsePayload(ev.data, "game_over"));
+      es.onerror = () => {
+        state.sseConnected = false;
+        setConnStatus("poll");
+        startFallbackPolling();
+        if (es.readyState === EventSource.CLOSED) {
+          if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
+          state.reconnectTimer = setTimeout(connectSse, 5000);
+        }
+      };
+    } catch (_) {
+      state.sseConnected = false;
+      setConnStatus("poll");
+      startFallbackPolling();
+    }
+  }
+
+  // Event bindings
+  el.modeTabs.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".mode-tab");
+    if (!btn || !btn.dataset.mode) return;
+    setMode(btn.dataset.mode, { applyDefaults: true });
+  });
+
+  el.seat0Kind.addEventListener("change", syncSeatVisibility);
+  el.seat1Kind.addEventListener("change", syncSeatVisibility);
+
+  el.toggleSidebarBtn.addEventListener("click", () => setSidebarCollapsed(!state.sidebarCollapsed));
+  el.sidebarCollapseInnerBtn.addEventListener("click", () => setSidebarCollapsed(true));
+  el.toggleSetupBtn.addEventListener("click", () => setSetupCollapsed(!state.setupCollapsed));
+
+  el.reloadFrameBtn.addEventListener("click", () => {
+    if (state.mountedIframeUrl) {
+      mountIframe(state.mountedIframeUrl, state.mountedGameCode, true);
+      showToast("已刷新 phase.rs 桌面");
+    }
+  });
+
+  el.openTabBtn.addEventListener("click", () => {
+    const target = state.mountedIframeUrl || "/";
+    window.open(target, "_blank", "noopener");
+  });
+
+  el.startMatchBtn.addEventListener("click", startNewMatch);
+  el.quickStartBtn.addEventListener("click", startNewMatch);
+
+  el.swapRematchBtn.addEventListener("click", () => {
+    if (state.activeMatch && state.activeMatch.game_code) {
+      sendControl({ action: "swap_rematch" });
+    } else {
+      const d0 = el.seat0Deck.value;
+      const k0 = el.seat0Kind.value;
+      const m0 = el.seat0Model.value;
+      el.seat0Deck.value = el.seat1Deck.value;
+      el.seat1Deck.value = d0;
+      el.seat0Kind.value = el.seat1Kind.value;
+      el.seat1Kind.value = k0;
+      el.seat0Model.value = el.seat1Model.value;
+      el.seat1Model.value = m0;
+      syncSeatVisibility();
+      startNewMatch();
+    }
+  });
+
+  el.rematchBtn.addEventListener("click", () => {
+    if (state.activeMatch && state.activeMatch.game_code) {
+      sendControl({ action: "rematch" });
+    } else {
+      startNewMatch();
+    }
+  });
+
+  const handlePauseToggle = () => {
+    sendControl({ action: state.paused ? "resume" : "pause" });
+  };
+  el.pauseResumeBtn.addEventListener("click", handlePauseToggle);
+  el.miniPauseBtn.addEventListener("click", handlePauseToggle);
+
+  const handleStep = () => {
+    sendControl({ action: "step" });
+  };
+  el.stepBtn.addEventListener("click", handleStep);
+  el.miniStepBtn.addEventListener("click", handleStep);
+
+  el.stepDelay.addEventListener("input", () => {
+    const ms = parseInt(el.stepDelay.value, 10) || 700;
+    el.stepDelayVal.textContent = `${ms}ms`;
+    if (state.activeMatch && state.activeMatch.game_code) {
+      if (state.speedDebounce) clearTimeout(state.speedDebounce);
+      state.speedDebounce = setTimeout(() => {
+        sendControl({ action: "speed", step_delay_ms: ms }, { silent: true });
+      }, 150);
+    }
+  });
+
+  el.openHands.addEventListener("change", () => {
+    if (state.activeMatch && state.activeMatch.game_code) {
+      sendControl({ action: "open_hands", open_hands: Boolean(el.openHands.checked) }, { silent: true });
+      showToast(el.openHands.checked ? "已开启明牌观战" : "已关闭明牌观战");
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "select" || tag === "textarea") return;
+    if (ev.key === "]" || ev.key === "[") {
+      setSidebarCollapsed(!state.sidebarCollapsed);
+    } else if (ev.code === "Space" && state.activeMatch && state.activeMatch.game_code && state.mode === "ai-vs-ai") {
+      ev.preventDefault();
+      handlePauseToggle();
+    } else if (ev.key === "." && state.activeMatch && state.activeMatch.game_code) {
+      ev.preventDefault();
+      handleStep();
+    }
+  });
+
+  // Boot
+  syncSeatVisibility();
+  updatePlaybackControls();
+  refreshInfo({ mountIfActive: true }).then(() => {
+    pollTelemetryOnce();
+    connectSse();
+  });
+})();
+</script>
+</body>
+</html>

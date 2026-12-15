@@ -33,6 +33,7 @@ from mtg_alphazero.cli import (
     _next_gumbel_c_scale,
     _nn_value_weight_for_iter,
 )
+from mtg_alphazero.cluster import GoldenClusterOrchestrator
 from mtg_alphazero.features import (
     OPP_SLOTS,
     V5_ACTION_DIM,
@@ -276,6 +277,10 @@ def test_v8_config_deck_split_isolation_and_curriculum() -> None:
     assert tr["oracle_distill_beta"] > 0.0
     assert tr["oracle_td_awr_blend"] > 0.0
 
+    cl = cfg["cluster"]
+    assert cl["backup_per_iter_replay"] is True
+    assert cl["backup_anchor_shards"] is True
+    assert cl["proactive_rotate_hours"] == pytest.approx(10.0)
 
 
 def test_v8_zero_hidden_info_leakage_static_audit(tmp_path: Path) -> None:
@@ -693,6 +698,79 @@ def test_v8_mcts_jvm_props_eval_cap_and_warm_start(tmp_path: Path) -> None:
     assert loaded_v8.belief_dim == V8_BELIEF_DIM
     sess = ort.InferenceSession(str(champ_json.with_name(f"{champ_json.stem}_encoder.onnx")), providers=["CPUExecutionProvider"])
     assert len(sess.get_outputs()) == 8 and sess.get_outputs()[-1].name == "opp_belief_probs"
+
+
+def test_v8_cluster_pillar6_resilience(tmp_path: Path) -> None:
+    """Verify Pillar 6 proactive 10h rotation, anchor shard packing, and V7->V8 cluster init."""
+    v7_model = AlphaZeroV5TransformerNet(
+        hidden_dim=64,
+        num_layers=2,
+        num_heads=4,
+        ffn_dim=128,
+        opp_dim=V5_OPP_DIM,
+        belief_dim=V7_BELIEF_DIM,
+    )
+    v7_pt = tmp_path / "init_v7.pt"
+    v7_json = tmp_path / "init_v7.json"
+    v7_model.save_bundle(v7_pt, v7_json, metadata={"iteration": 20})
+
+    cfg_p = tmp_path / "v8_test_cfg.json"
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "model": {
+                    "arch": "v8_transformer",
+                    "hidden_dim": 64,
+                    "num_layers": 2,
+                    "num_heads": 4,
+                    "ffn_dim": 128,
+                    "opp_dim": V8_OPP_DIM,
+                    "belief_dim": V8_BELIEF_DIM,
+                },
+                "cluster": {
+                    "release_tag": "v8-latest",
+                    "backup_per_iter_replay": True,
+                    "backup_anchor_shards": True,
+                    "replay_tail_iters": 6,
+                    "proactive_rotate_hours": 10.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    anchor_dir = tmp_path / "anchor_corpus"
+    for c in range(3):
+        ch = anchor_dir / f"chunk_{c:03d}"
+        ch.mkdir(parents=True)
+        (ch / "done.json").write_text("{}", encoding="utf-8")
+        (ch / "games_summary.jsonl").write_text('{"i":0}\n', encoding="utf-8")
+        with gzip.open(ch / "trajectories.jsonl.gz", "wt", encoding="utf-8") as gf:
+            gf.write('{"x":' + str(c) + '}\n')
+
+    orch = GoldenClusterOrchestrator(
+        config_path=cfg_p,
+        run_dir=tmp_path / "cluster_run",
+        init_checkpoint=v7_pt,
+        anchor_corpus_dir=anchor_dir,
+        release_tag="v8-latest",
+        client=object(),  # type: ignore[arg-type]
+    )
+    # 1. Cluster init automatically warm-started V7 -> V8
+    loaded, _ = load_any_checkpoint(orch.champ_pt, device="cpu")
+    assert isinstance(loaded, AlphaZeroV5TransformerNet)
+    assert loaded.opp_dim == V8_OPP_DIM and loaded.belief_dim == V8_BELIEF_DIM
+
+    # 2. Proactive 10h rotation check
+    assert orch.should_proactive_rotate(now_ts=orch._boot_ts + 9.5 * 3600.0) is False
+    assert orch.should_proactive_rotate(now_ts=orch._boot_ts + 10.01 * 3600.0) is True
+
+    # 3. Anchor shard packing respects max_shard_bytes and packs all chunks cleanly
+    shards = orch._pack_anchor_shards(max_shard_bytes=1024 * 1024)
+    assert len(shards) == 1 and shards[0].name == "anchor_shard_01.tar.gz"
+    with tarfile.open(shards[0], "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "chunk_000/done.json" in names and "chunk_002/trajectories.jsonl.gz" in names
 
 
 def test_v8_cross_stage_value_brake_does_not_throttle_healthy_stage3() -> None:

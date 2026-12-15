@@ -21,8 +21,8 @@ from .forge_env import REPO_ROOT
 
 DEFAULT_STUDIO_WEIGHTS_DIR = REPO_ROOT / ".runtime" / "studio_weights"
 SYNC_CONFIG_FILENAME = "studio_sync.json"
-DEFAULT_GITHUB_REPO = os.environ.get("MTG_ALPHAZERO_GITHUB_REPO", "ice-world/mtg-alphazero")
-DEFAULT_GITHUB_TAG = os.environ.get("MTG_ALPHAZERO_GITHUB_TAG", "v0.3.0")
+DEFAULT_GITHUB_REPO = "ice-world/mtg-alphazero"
+DEFAULT_GITHUB_TAG = "v7-latest"
 DEFAULT_GITHUB_ASSET = "champion_v8_onnx.zip"
 VALID_JSON_FORMATS = {"alphazero_mlp_v1", "alphazero_v3_attn", "alphazero_v4_entity", "alphazero_v5_onnx"}
 
@@ -97,10 +97,25 @@ def _inspect_weight_json(path: Path) -> dict[str, Any]:
                 "请打包上传 `.zip` 权重包或保留同目录 `.onnx` 文件。"
             )
         total_bytes += enc_p.stat().st_size + ptr_p.stat().st_size
+    global_dim = int(obj.get("global_dim") or 0)
+    entity_dim = int(obj.get("entity_dim") or 0)
+    deck_dim = int(obj.get("deck_dim") or 0)
+    is_v9 = deck_dim > 0 or global_dim >= 52 or entity_dim >= 82
+    if fmt == "alphazero_v5_onnx":
+        arch_tag = "V9 Pioneer" if is_v9 else ("V8/V5 ONNX")
+    elif fmt:
+        arch_tag = fmt
+    else:
+        arch_tag = "linear_25param"
     return {
         "name": path.name,
         "path": str(path.resolve()),
         "format": fmt or "linear_25param",
+        "arch_tag": arch_tag,
+        "is_v9": is_v9,
+        "global_dim": global_dim or None,
+        "entity_dim": entity_dim or None,
+        "deck_dim": deck_dim or None,
         "hidden_dim": obj.get("hidden_dim"),
         "iteration": int(iteration) if isinstance(iteration, (int, float)) else None,
         "val_seat_win_acc": round(float(val_acc), 4) if isinstance(val_acc, (int, float)) else None,
@@ -494,7 +509,7 @@ def sync_github_release_weights(
     min_interval_sec: float = 0.0,
     timeout_sec: float = 90.0,
 ) -> dict[str, Any]:
-    """Sync the latest champion checkpoint from a GitHub Release (e.g. `v0.3.0` / `champion_v8_onnx.zip`).
+    """Sync the latest champion checkpoint from a GitHub Release (e.g. `v5-latest` / `champion_v5_onnx.zip`).
 
     Uses lightweight release metadata (`id:updated_at:size`) to skip redundant downloads when already up to date.
     Automatically reuses local `gh auth token`, Windows/macOS `git credential fill`, `GITHUB_TOKEN`, or a saved PAT.
@@ -590,7 +605,7 @@ def sync_github_release_weights(
     prev_sha = str(cfg.get("last_sha256") or "")
 
     def _maybe_sync_dense_oracle_bin() -> bool:
-        """Keep `checkpoints/oracle_text_dense32_int8.bin` synced when the Release provides it (required for V7/V8)."""
+        """Keep `checkpoints/oracle_text_dense32_int8.bin` synced when the Release provides it (required for V7)."""
         dense_asset = next((a for a in assets if a.get("name") == "oracle_text_dense32_int8.bin"), None)
         if dense_asset is None:
             return False

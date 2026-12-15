@@ -1,4 +1,4 @@
-"""Standalone local Web Studio for real-time MTG Commander AI experiments (Moxfield/custom decks + Google Drive weights + live SSE tabletop)."""
+"""Standalone local Web Studio for real-time MTG Pioneer 1v1 & Commander AI experiments."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import queue
 import random
+import re
 import subprocess
 import threading
 import time
@@ -20,6 +22,7 @@ import webbrowser
 
 from .deck_import import (
     DEFAULT_CUSTOM_DECKS_DIR,
+    _is_constructed_format,
     delete_custom_deck,
     fetch_deck_from_url,
     list_all_decks,
@@ -58,8 +61,100 @@ from .weights_loader import (
 DEFAULT_STUDIO_SESSIONS_DIR = REPO_ROOT / ".runtime" / "studio_sessions"
 
 
-def _load_default_mcts_cfg() -> dict[str, Any]:
-    for fname in ("v8.json", "commander_4p.json", "v7.json", "v6.json", "v5.json", "default.json"):
+def _wilson_ci(wins: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
+    if n <= 0:
+        return (0.0, 0.0)
+    p = wins / n
+    denom = 1.0 + z * z / n
+    center = (p + z * z / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def _exact_mcnemar_p(b: int, c: int) -> float:
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) * (0.5**n)
+    return min(1.0, 2.0 * tail)
+
+
+def _manifest_is_v9(json_path: Path | str) -> bool:
+    try:
+        p = Path(json_path)
+        if not p.is_file():
+            return False
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return isinstance(obj, dict) and (
+            int(obj.get("deck_dim", 0) or 0) > 0
+            or int(obj.get("global_dim", 0) or 0) >= 52
+            or int(obj.get("entity_dim", 0) or 0) >= 82
+        )
+    except Exception:
+        return False
+
+
+_FORGE_WINNER_RE = re.compile(r"(?:Heur|Ai)\(([1-4])\)-.+")
+
+
+def _parse_forge_game_row(row: dict[str, Any]) -> tuple[int | None, int, str, Any]:
+    """Parse one line of Forge anvil `-results games.jsonl` into (winner_seat, turns, ending, first)."""
+    ws = row.get("winnerSeat")
+    if ws is None:
+        ws = row.get("winner_seat")
+    winner_seat = int(ws) if ws is not None else None
+    if winner_seat is None and isinstance(row.get("winner"), str):
+        m = _FORGE_WINNER_RE.fullmatch(row["winner"].strip())
+        if m:
+            winner_seat = int(m.group(1)) - 1
+    turns = int(row.get("turns") or 0)
+    ending = str(
+        row.get("ending")
+        or row.get("cap")
+        or ("clock" if row.get("draw_clock") else row.get("status") or ("won" if winner_seat is not None else "ended"))
+    )
+    return winner_seat, turns, ending, row.get("first")
+
+
+def _load_default_mcts_cfg(game_format: str = "Commander") -> dict[str, Any]:
+    if _is_constructed_format(game_format):
+        p_cfg = REPO_ROOT / "configs" / "pioneer_v9.json"
+        if p_cfg.is_file():
+            try:
+                return dict(json.loads(p_cfg.read_text(encoding="utf-8")).get("mcts") or {})
+            except Exception:
+                pass
+        return {
+            "enabled": True,
+            "gumbel": True,
+            "gumbel_max_actions": 8,
+            "gumbel_c_visit": 16.0,
+            "gumbel_c_scale": 0.14,
+            "sims": 32,
+            "attack_sims": 14,
+            "block_sims": 12,
+            "stack_sims": 12,
+            "own_stack_sims": 6,
+            "end_step_sims": 8,
+            "upkeep_sims": 6,
+            "combat_begin_sims": 8,
+            "max_depth": 4,
+            "per_turn_main": 3,
+            "per_turn_attack": 2,
+            "per_turn_block": 2,
+            "c_puct": 1.4,
+            "fpu_reduction": 0.15,
+            "fpu_root_reduction": 0.05,
+            "dirichlet_alpha": 0.3,
+            "dirichlet_eps": 0.25,
+            "temperature_train": 1.0,
+            "temperature_eval": 0.0,
+            "learned_mulligan": True,
+            "combat_lookahead_1cycle": True,
+            "leaf_abs_weight": 0.60,
+        }
+    for fname in ("v7.json", "v6.json", "v5.json", "default.json"):
         cfg_path = REPO_ROOT / "configs" / fname
         if cfg_path.is_file():
             try:
@@ -91,7 +186,7 @@ def _load_default_mcts_cfg() -> dict[str, Any]:
 
 @dataclass
 class LiveSession:
-    """Tracks one live Forge Commander game subprocess and streams replay.jsonl events via SSE."""
+    """Tracks one live Forge game subprocess (Pioneer 1v1 or Commander 4P) and streams replay.jsonl events via SSE."""
 
     session_id: str
     session_dir: Path
@@ -103,6 +198,11 @@ class LiveSession:
     use_mcts: bool
     sims: int
     nn_value_weight: float
+    game_format: str = "Commander"
+    num_players: int = 4
+    opponent_mode: str = "forge"
+    opponent_weight_label: str = "ForgeDefault"
+    metagame_mode: str = "none"
     status: str = "starting"  # starting | running | finished | stopped | error
     error: str = ""
     created_at: float = field(default_factory=time.time)
@@ -180,9 +280,14 @@ class LiveSession:
                 "session_id": self.session_id,
                 "status": self.status,
                 "error": self.error,
+                "format": self.game_format,
+                "num_players": self.num_players,
                 "pod": self.pod,
                 "ai_seat": self.ai_seat,
                 "weight_label": self.weight_label,
+                "opponent_mode": self.opponent_mode,
+                "opponent_weight_label": self.opponent_weight_label,
+                "metagame_mode": self.metagame_mode,
                 "seed": self.seed,
                 "use_mcts": self.use_mcts,
                 "sims": self.sims,
@@ -228,6 +333,148 @@ class LiveSession:
             }
 
 
+@dataclass
+class BatchBenchSession:
+    """Runs a paired-seed 1v1 Swap-Sides benchmark and preserves per-game replays for instant visual inspection."""
+
+    bench_id: str
+    bench_dir: Path
+    pod: list[str]
+    weight_label: str
+    opponent_mode: str
+    opponent_weight_label: str
+    planned_pairs: int
+    base_seed: int
+    use_mcts: bool
+    sims: int
+    nn_value_weight: float
+    metagame_mode: str = "none"
+    status: str = "running"  # running | finished | stopped | error
+    error: str = ""
+    created_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    pairs: list[dict[str, Any]] = field(default_factory=list)
+    game_dirs: dict[str, Path] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _stop_flag: bool = False
+    _active_procs: list[subprocess.Popen[bytes]] = field(default_factory=list)
+
+    def stop(self) -> None:
+        self._stop_flag = True
+        with self._lock:
+            procs = list(self._active_procs)
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=2.5)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+        with self._lock:
+            if self.status == "running":
+                self.status = "stopped"
+                self.finished_at = time.time()
+
+    def summary_dict(self) -> dict[str, Any]:
+        with self._lock:
+            h2h_cand_wins = 0
+            h2h_opp_wins = 0
+            h2h_total = 0
+            natural_games = 0
+            finished_games = 0
+            completed_pairs = 0
+            sweeps_2_0 = 0
+            splits_1_1 = 0
+            sweeps_0_2 = 0
+            matched_opening = 0
+            matched_kept = 0
+            turns_sum = 0
+            turns_n = 0
+            for pr in self.pairs:
+                ga = pr.get("game_a") or {}
+                gb = pr.get("game_b") or {}
+                for g in (ga, gb):
+                    if g.get("status") == "finished":
+                        finished_games += 1
+                        if g.get("natural"):
+                            natural_games += 1
+                        if g.get("cand_won") is not None:
+                            h2h_total += 1
+                            if g["cand_won"]:
+                                h2h_cand_wins += 1
+                            else:
+                                h2h_opp_wins += 1
+                        if g.get("turns"):
+                            turns_sum += int(g["turns"])
+                            turns_n += 1
+                if ga.get("status") == "finished" and gb.get("status") == "finished":
+                    completed_pairs += 1
+                    if pr.get("matched_opening_hands"):
+                        matched_opening += 1
+                    if pr.get("matched_kept_hands"):
+                        matched_kept += 1
+                    ca = ga.get("cand_won")
+                    cb = gb.get("cand_won")
+                    if ca is not None and cb is not None:
+                        if ca and cb:
+                            sweeps_2_0 += 1
+                        elif (not ca) and (not cb):
+                            sweeps_0_2 += 1
+                        else:
+                            splits_1_1 += 1
+            ci_lo, ci_hi = _wilson_ci(h2h_cand_wins, h2h_total)
+            mcn_p = _exact_mcnemar_p(sweeps_2_0, sweeps_0_2)
+            return {
+                "bench_id": self.bench_id,
+                "status": self.status,
+                "error": self.error,
+                "pod": list(self.pod),
+                "weight_label": self.weight_label,
+                "opponent_mode": self.opponent_mode,
+                "opponent_weight_label": self.opponent_weight_label,
+                "planned_pairs": self.planned_pairs,
+                "completed_pairs": completed_pairs,
+                "total_games": self.planned_pairs * 2,
+                "finished_games": finished_games,
+                "natural_games": natural_games,
+                "h2h_total_games": h2h_total,
+                "h2h_cand_wins": h2h_cand_wins,
+                "h2h_opp_wins": h2h_opp_wins,
+                "h2h_win_rate": round(h2h_cand_wins / h2h_total, 4) if h2h_total > 0 else 0.0,
+                "h2h_wilson_95": [round(ci_lo, 4), round(ci_hi, 4)],
+                "sweeps_2_0": sweeps_2_0,
+                "splits_1_1": splits_1_1,
+                "sweeps_0_2": sweeps_0_2,
+                "mcnemar_p": round(mcn_p, 4),
+                "matched_opening_hands": matched_opening,
+                "matched_kept_hands": matched_kept,
+                "avg_turns": round(turns_sum / turns_n, 1) if turns_n > 0 else 0.0,
+                "use_mcts": self.use_mcts,
+                "sims": self.sims,
+                "nn_value_weight": self.nn_value_weight,
+                "metagame_mode": self.metagame_mode,
+                "elapsed_sec": round((self.finished_at or time.time()) - self.created_at, 1),
+                "pairs": [dict(p) for p in self.pairs],
+            }
+
+    def game_replay_bundle(self, game_id: str) -> dict[str, Any] | None:
+        gdir = self.game_dirs.get(game_id)
+        if not gdir:
+            return None
+        replay_jsonl = gdir / "replay.jsonl"
+        games_summary = gdir / "games_summary.jsonl"
+        if not replay_jsonl.is_file():
+            return None
+        return load_replay_data(
+            replay_jsonl=replay_jsonl,
+            games_summary_jsonl=games_summary if games_summary.is_file() else None,
+            model_label=self.weight_label,
+        )
+
+
 class StudioState:
     """Shared mutable state for the local Web Studio server."""
 
@@ -240,6 +487,7 @@ class StudioState:
         weights_dir: Path | None = None,
         sessions_dir: Path | None = None,
         art_cache_dir: Path | None = None,
+        default_format: str = "pioneer",
     ) -> None:
         self.forge_dir_override = Path(forge_dir).resolve() if forge_dir else None
         self.extra_weights_dirs = [Path(d).resolve() for d in (extra_weights_dirs or [])]
@@ -247,11 +495,13 @@ class StudioState:
         self.weights_dir = (weights_dir or DEFAULT_STUDIO_WEIGHTS_DIR).resolve()
         self.sessions_dir = (sessions_dir or DEFAULT_STUDIO_SESSIONS_DIR).resolve()
         self.art_cache_dir = (art_cache_dir or DEFAULT_SCRYFALL_CACHE_DIR).resolve()
+        self.default_format = "pioneer" if _is_constructed_format(default_format) else "commander"
         self.custom_decks_dir.mkdir(parents=True, exist_ok=True)
         self.weights_dir.mkdir(parents=True, exist_ok=True)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self.art_cache_dir.mkdir(parents=True, exist_ok=True)
         self.sessions: dict[str, LiveSession] = {}
+        self.benchmarks: dict[str, BatchBenchSession] = {}
         self.lock = threading.Lock()
 
     def check_environment(self) -> dict[str, Any]:
@@ -277,6 +527,7 @@ class StudioState:
             hint = "检测到 Forge，但 Java overlay 尚未编译完整：请运行 `mtg-alphazero build`。"
         return {
             "ready": ready,
+            "default_format": self.default_format,
             "forge_dir": str(forge_path) if forge_path else None,
             "forge_error": forge_err,
             "overlay_ready": overlay_ready,
@@ -285,83 +536,37 @@ class StudioState:
             "ram_gb": hw["ram_gb"],
             "recommended_heap_mb": hw["heap_mb"],
             "active_sessions": [s.summary_dict() for s in list(self.sessions.values())[-8:]],
+            "active_benchmarks": [b.summary_dict() for b in list(self.benchmarks.values())[-4:]],
         }
 
-    def start_live_session(self, req: dict[str, Any]) -> LiveSession:
-        env_info = self.check_environment()
-        if not env_info["ready"]:
-            raise RuntimeError(env_info["hint"] or "Forge 环境未就绪。")
-
-        forge_dir = Path(env_info["forge_dir"])
-        pod = [str(x).strip() for x in (req.get("pod") or []) if str(x).strip()]
-        if len(pod) != 4:
-            raise ValueError("指挥官对战需要准确指定 4 个席位的套牌。")
-
-        ai_seat = int(req.get("ai_seat", 0))
-        if ai_seat < 0 or ai_seat > 3:
-            raise ValueError("AI 席位必须在 0 到 3 之间。")
-
-        weight_path_raw = str(req.get("weight_path") or "").strip()
-        if not weight_path_raw:
-            raise ValueError("请先选择一个模型权重文件（或从 Google Drive 导入）。")
-        wpath = Path(weight_path_raw).resolve()
-        if not wpath.is_file():
-            raise FileNotFoundError(f"权重文件不存在: {wpath}")
-
-        deep_think = bool(req.get("deep_think", False))
-        use_mcts = bool(req.get("use_mcts", True)) or deep_think
-        default_sims = 48 if deep_think else 16
-        sims = max(2, min(64, int(req.get("sims", default_sims))))
-        if deep_think and "sims" not in req:
-            sims = 48
-        attack_sims = max(2, min(48, int(req.get("attack_sims", 24 if deep_think else max(4, sims * 3 // 4)))))
-        block_sims = max(2, min(32, int(req.get("block_sims", 16 if deep_think else max(4, sims // 2)))))
-        stack_sims = max(2, min(24, int(req.get("stack_sims", 16 if deep_think else max(4, sims // 2)))))
-        own_stack_sims = max(0, min(24, int(req.get("own_stack_sims", 12 if deep_think else 6))))
-        end_step_sims = max(0, min(24, int(req.get("end_step_sims", 12 if deep_think else 6))))
-        upkeep_sims = max(0, min(24, int(req.get("upkeep_sims", 10 if deep_think else 6))))
-        combat_begin_sims = max(0, min(24, int(req.get("combat_begin_sims", 10 if deep_think else 6))))
-        opp_lookahead = float(req.get("opp_turn_lookahead_prob", 1.0 if deep_think else 0.25))
-        nn_val_w = max(0.0, min(1.0, float(req.get("nn_value_weight", 0.30))))
-        seed = int(req.get("seed") if req.get("seed") is not None else random.randint(100000, 99999999))
-        timeout_sec = max(60, min(1800, int(req.get("timeout_sec", 900 if deep_think else 600))))
-
-        sid = f"live_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-        sdir = self.sessions_dir / sid
-        sdir.mkdir(parents=True, exist_ok=True)
-        stage_dir = stage_pod_decks(pod, sdir / "decks", custom_dir=self.custom_decks_dir, forge_dir=forge_dir)
-        staged_names = [
-            sanitize_deck_id(d) if (self.custom_decks_dir / f"{sanitize_deck_id(d)}.dck").is_file() else d
-            for d in pod
-        ]
-
-        session = LiveSession(
-            session_id=sid,
-            session_dir=sdir,
-            pod=staged_names,
-            ai_seat=ai_seat,
-            weight_path=str(wpath),
-            weight_label=wpath.name,
-            seed=seed,
-            use_mcts=use_mcts,
-            sims=sims,
-            nn_value_weight=nn_val_w,
-        )
-        with self.lock:
-            self.sessions[sid] = session
-
-        # Prepare Forge JVM command
-        spec_file = sdir / "jobs.tsv"
-        mode = "eval" if use_mcts else "policy_greedy"
-        spec_file.write_text(
-            "\t".join([sid, str(seed), str(ai_seat), mode, str(wpath), ",".join(staged_names)]) + "\n",
-            encoding="utf-8",
-        )
-
-        replay_jsonl = sdir / "replay.jsonl"
-        audit_file = sdir / "audit.jsonl"
-        games_file = sdir / "games.jsonl"
-        mcts_cfg = _load_default_mcts_cfg()
+    def _build_mcts_props_and_cmd(
+        self,
+        *,
+        stage_dir: Path,
+        staged_names: list[str],
+        spec_file: Path,
+        audit_file: Path,
+        replay_jsonl: Path,
+        games_file: Path,
+        is_constructed: bool,
+        use_mcts: bool,
+        deep_think: bool,
+        sims: int,
+        attack_sims: int,
+        block_sims: int,
+        stack_sims: int,
+        own_stack_sims: int,
+        end_step_sims: int,
+        upkeep_sims: int,
+        combat_begin_sims: int,
+        opp_lookahead: float,
+        nn_val_w: float,
+        timeout_sec: int,
+        combat_lookahead_1cycle: bool,
+        metagame_mode: str,
+        mixed_v9_h2h: bool,
+    ) -> list[str]:
+        mcts_cfg = _load_default_mcts_cfg("Constructed" if is_constructed else "Commander")
         mcts_cfg.update(
             {
                 "enabled": use_mcts,
@@ -379,9 +584,17 @@ class StudioState:
                 "opp_turn_lookahead_prob": opp_lookahead,
             }
         )
+        if is_constructed:
+            mcts_cfg["combat_lookahead_1cycle"] = bool(combat_lookahead_1cycle)
+            if str(metagame_mode or "none").strip().lower() == "train":
+                mcts_cfg["metagame_dir"] = str((REPO_ROOT / "decks" / "pioneer").resolve())
+            else:
+                mcts_cfg["metagame_dir"] = "none"
+            if mixed_v9_h2h:
+                mcts_cfg["v9_only_search"] = True
+                mcts_cfg["non_v9_nn_value_weight_cap"] = 0.35
         props = mcts_jvm_props(mcts_cfg, nn_value_weight=nn_val_w, is_eval=True, avoidable_delegate_penalty=0.0)
         hw = detect_hardware(workers=1)
-
         cmd = forge_java_base_cmd(
             JAVA_DIR / "java.args",
             stage_dir,
@@ -390,6 +603,7 @@ class StudioState:
         )
         cmd += props
         clock_extra_sec = max(0, int(timeout_sec) - 300)
+        forge_fmt = "Constructed" if is_constructed else "Commander"
         cmd += [
             "-Daz.mcts.integrity=false",
             f"-Daz.clockExtraSec={clock_extra_sec}",
@@ -401,7 +615,7 @@ class StudioState:
             "-d",
             *[d + ".dck" for d in staged_names],
             "-f",
-            "Commander",
+            forge_fmt,
             "-range",
             "0",
             "1",
@@ -420,17 +634,188 @@ class StudioState:
             "-results",
             str(games_file),
         ]
+        return cmd
 
+    def _resolve_staged_names(self, pod: list[str], is_constructed: bool) -> list[str]:
+        c_dir = (self.custom_decks_dir / "pioneer") if is_constructed else self.custom_decks_dir
+        return [
+            sanitize_deck_id(d) if (c_dir / f"{sanitize_deck_id(d)}.dck").is_file() else d
+            for d in pod
+        ]
+
+    def start_live_session(self, req: dict[str, Any]) -> LiveSession:
+        env_info = self.check_environment()
+        if not env_info["ready"]:
+            raise RuntimeError(env_info["hint"] or "Forge 环境未就绪。")
+
+        forge_dir = Path(env_info["forge_dir"])
+        req_fmt = str(req.get("format") or "Commander").strip()
+        is_constructed = _is_constructed_format(req_fmt)
+        game_format = "Constructed" if is_constructed else "Commander"
+        n_players = 2 if is_constructed else 4
+
+        pod = [str(x).strip() for x in (req.get("pod") or []) if str(x).strip()]
+        if len(pod) != n_players:
+            if is_constructed:
+                raise ValueError("先驱 1v1 对战需要准确指定 2 套牌（Seat 0 先手 vs Seat 1 后手）。")
+            raise ValueError("指挥官对战需要准确指定 4 个席位的套牌。")
+
+        ai_seat = int(req.get("ai_seat", 0))
+        if ai_seat < 0 or ai_seat >= n_players:
+            raise ValueError(f"AI 席位必须在 0 到 {n_players - 1} 之间。")
+
+        weight_path_raw = str(req.get("weight_path") or "").strip()
+        if not weight_path_raw:
+            raise ValueError("请先选择一个模型权重文件（或从云端同步/上传）。")
+        wpath = Path(weight_path_raw).resolve()
+        if not wpath.is_file():
+            raise FileNotFoundError(f"权重文件不存在: {wpath}")
+
+        opponent_mode = str(req.get("opponent_mode") or "forge").strip().lower()
+        opp_wpath: Path | None = None
+        opp_label = "ForgeDefault"
+        opp_use_mcts = bool(req.get("opponent_use_mcts", True))
+        if is_constructed and opponent_mode == "ai":
+            opp_raw = str(req.get("opponent_weight_path") or "").strip()
+            if not opp_raw:
+                raise ValueError("AI 内战模式需要为对手选择第二个模型权重。")
+            opp_wpath = Path(opp_raw).resolve()
+            if not opp_wpath.is_file():
+                raise FileNotFoundError(f"对手权重文件不存在: {opp_wpath}")
+            opp_label = opp_wpath.name
+        else:
+            opponent_mode = "forge"
+
+        deep_think = bool(req.get("deep_think", False))
+        use_mcts = bool(req.get("use_mcts", True)) or deep_think
+        default_sims = 48 if deep_think else (32 if is_constructed else 16)
+        sims = max(2, min(64, int(req.get("sims", default_sims))))
+        if deep_think and "sims" not in req:
+            sims = 48
+        attack_sims = max(
+            2,
+            min(48, int(req.get("attack_sims", 24 if deep_think else (14 if is_constructed else max(4, sims * 3 // 4))))),
+        )
+        block_sims = max(
+            2,
+            min(32, int(req.get("block_sims", 16 if deep_think else (12 if is_constructed else max(4, sims // 2))))),
+        )
+        stack_sims = max(
+            2,
+            min(24, int(req.get("stack_sims", 16 if deep_think else (12 if is_constructed else max(4, sims // 2))))),
+        )
+        own_stack_sims = max(0, min(24, int(req.get("own_stack_sims", 12 if deep_think else 6))))
+        end_step_sims = max(0, min(24, int(req.get("end_step_sims", 12 if deep_think else (8 if is_constructed else 6)))))
+        upkeep_sims = max(0, min(24, int(req.get("upkeep_sims", 10 if deep_think else 6))))
+        combat_begin_sims = max(0, min(24, int(req.get("combat_begin_sims", 10 if deep_think else (8 if is_constructed else 6)))))
+        opp_lookahead = float(req.get("opp_turn_lookahead_prob", 1.0 if deep_think else (0.5 if is_constructed else 0.25)))
+        default_nnw = (0.65 if _manifest_is_v9(wpath) else 0.35) if is_constructed else 0.25
+        nn_val_w = max(0.0, min(1.0, float(req.get("nn_value_weight", default_nnw))))
+        combat_lookahead_1cycle = bool(req.get("combat_lookahead_1cycle", is_constructed))
+        metagame_mode = str(req.get("metagame_mode") or "none").strip().lower()
+        seed = int(req.get("seed") if req.get("seed") is not None else random.randint(100000, 99999999))
+        timeout_sec = max(60, min(1800, int(req.get("timeout_sec", 900 if deep_think else (360 if is_constructed else 600)))))
+
+        sid = f"live_{'p1v1_' if is_constructed else ''}{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        sdir = self.sessions_dir / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        stage_dir = stage_pod_decks(
+            pod,
+            sdir / "decks",
+            custom_dir=self.custom_decks_dir,
+            forge_dir=forge_dir,
+            game_format=game_format,
+        )
+        staged_names = self._resolve_staged_names(pod, is_constructed)
+
+        session = LiveSession(
+            session_id=sid,
+            session_dir=sdir,
+            pod=staged_names,
+            ai_seat=ai_seat,
+            weight_path=str(wpath),
+            weight_label=wpath.name,
+            seed=seed,
+            use_mcts=use_mcts,
+            sims=sims,
+            nn_value_weight=nn_val_w,
+            game_format=game_format,
+            num_players=n_players,
+            opponent_mode=opponent_mode,
+            opponent_weight_label=opp_label,
+            metagame_mode=metagame_mode,
+        )
+        with self.lock:
+            self.sessions[sid] = session
+
+        # Prepare Forge JVM jobs.tsv (eval/policy_greedy for single-AI; league for 1v1 AI-vs-AI H2H)
+        spec_file = sdir / "jobs.tsv"
+        mixed_v9_h2h = False
+        if is_constructed and opponent_mode == "ai" and opp_wpath is not None:
+            cand_spec = f"{'mcts_greedy' if use_mcts else 'policy_greedy'}|{wpath}"
+            opp_spec = f"{'mcts_greedy' if opp_use_mcts else 'policy_greedy'}|{opp_wpath}"
+            specs = ["", ""]
+            specs[ai_seat] = cand_spec
+            specs[1 - ai_seat] = opp_spec
+            mixed_v9_h2h = _manifest_is_v9(wpath) != _manifest_is_v9(opp_wpath)
+            spec_file.write_text(
+                "\t".join([sid, str(seed), str(ai_seat), "league", str(wpath), ",".join(staged_names), ";".join(specs)]) + "\n",
+                encoding="utf-8",
+            )
+        else:
+            mode = "eval" if use_mcts else "policy_greedy"
+            spec_file.write_text(
+                "\t".join([sid, str(seed), str(ai_seat), mode, str(wpath), ",".join(staged_names)]) + "\n",
+                encoding="utf-8",
+            )
+
+        replay_jsonl = sdir / "replay.jsonl"
+        audit_file = sdir / "audit.jsonl"
+        games_file = sdir / "games.jsonl"
+        cmd = self._build_mcts_props_and_cmd(
+            stage_dir=stage_dir,
+            staged_names=staged_names,
+            spec_file=spec_file,
+            audit_file=audit_file,
+            replay_jsonl=replay_jsonl,
+            games_file=games_file,
+            is_constructed=is_constructed,
+            use_mcts=use_mcts,
+            deep_think=deep_think,
+            sims=sims,
+            attack_sims=attack_sims,
+            block_sims=block_sims,
+            stack_sims=stack_sims,
+            own_stack_sims=own_stack_sims,
+            end_step_sims=end_step_sims,
+            upkeep_sims=upkeep_sims,
+            combat_begin_sims=combat_begin_sims,
+            opp_lookahead=opp_lookahead,
+            nn_val_w=nn_val_w,
+            timeout_sec=timeout_sec,
+            combat_lookahead_1cycle=combat_lookahead_1cycle,
+            metagame_mode=metagame_mode,
+            mixed_v9_h2h=mixed_v9_h2h,
+        )
+
+        vs_str = f" vs {opp_label}" if is_constructed else ""
         session.publish(
             {
                 "type": "status",
                 "status": "running",
                 "session_id": sid,
+                "format": game_format,
+                "num_players": n_players,
                 "pod": staged_names,
                 "ai_seat": ai_seat,
                 "weight_label": wpath.name,
+                "opponent_mode": opponent_mode,
+                "opponent_weight_label": opp_label,
                 "seed": seed,
-                "message": f"正在启动 Forge JVM 实时推演（Seed {seed} · {'Gumbel MCTS ' + str(sims) + ' sims' if use_mcts else '纯 NN 策略'}）...",
+                "message": (
+                    f"正在启动 Forge JVM {'先驱 1v1' if is_constructed else '指挥官 4P'} 实时推演"
+                    f"（Seed {seed} · {'Gumbel MCTS ' + str(sims) + ' sims' if use_mcts else '纯 NN 策略'}{vs_str}）..."
+                ),
             }
         )
 
@@ -441,6 +826,338 @@ class StudioState:
         )
         t.start()
         return session
+
+    def start_batch_bench(self, req: dict[str, Any]) -> BatchBenchSession:
+        """Launch a paired-seed 1v1 Pioneer Swap-Sides benchmark with per-game visual replays."""
+        env_info = self.check_environment()
+        if not env_info["ready"]:
+            raise RuntimeError(env_info["hint"] or "Forge 环境未就绪。")
+
+        forge_dir = Path(env_info["forge_dir"])
+        pod = [str(x).strip() for x in (req.get("pod") or []) if str(x).strip()]
+        if len(pod) != 2:
+            raise ValueError("1v1 批量换边测试需要指定 2 套先驱套牌（套牌 A vs 套牌 B）。")
+
+        weight_path_raw = str(req.get("weight_path") or "").strip()
+        if not weight_path_raw:
+            raise ValueError("请先选择候选模型权重。")
+        wpath = Path(weight_path_raw).resolve()
+        if not wpath.is_file():
+            raise FileNotFoundError(f"权重文件不存在: {wpath}")
+
+        opponent_mode = str(req.get("opponent_mode") or "forge").strip().lower()
+        opp_wpath: Path | None = None
+        opp_label = "ForgeDefault"
+        opp_use_mcts = bool(req.get("opponent_use_mcts", True))
+        if opponent_mode == "ai":
+            opp_raw = str(req.get("opponent_weight_path") or "").strip()
+            if not opp_raw:
+                raise ValueError("AI 内战批量测试需要选择第二个模型权重。")
+            opp_wpath = Path(opp_raw).resolve()
+            if not opp_wpath.is_file():
+                raise FileNotFoundError(f"对手权重文件不存在: {opp_wpath}")
+            opp_label = opp_wpath.name
+        else:
+            opponent_mode = "forge"
+
+        planned_pairs = max(1, min(20, int(req.get("pairs", 4))))
+        base_seed = int(req.get("seed") if req.get("seed") is not None else random.randint(100000, 99999999))
+        deep_think = bool(req.get("deep_think", False))
+        use_mcts = bool(req.get("use_mcts", True)) or deep_think
+        sims = max(2, min(64, int(req.get("sims", 48 if deep_think else 32))))
+        attack_sims = max(2, min(48, int(req.get("attack_sims", 24 if deep_think else 14))))
+        block_sims = max(2, min(32, int(req.get("block_sims", 16 if deep_think else 12))))
+        stack_sims = max(2, min(24, int(req.get("stack_sims", 16 if deep_think else 12))))
+        default_nnw = 0.65 if _manifest_is_v9(wpath) else 0.35
+        nn_val_w = max(0.0, min(1.0, float(req.get("nn_value_weight", default_nnw))))
+        combat_lookahead_1cycle = bool(req.get("combat_lookahead_1cycle", True))
+        metagame_mode = str(req.get("metagame_mode") or "none").strip().lower()
+        timeout_sec = max(60, min(600, int(req.get("timeout_sec", 300))))
+
+        bid = f"bench_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        bdir = self.sessions_dir / bid
+        bdir.mkdir(parents=True, exist_ok=True)
+        stage_dir = stage_pod_decks(
+            pod,
+            bdir / "decks",
+            custom_dir=self.custom_decks_dir,
+            forge_dir=forge_dir,
+            game_format="Constructed",
+        )
+        staged_names = self._resolve_staged_names(pod, is_constructed=True)
+
+        rng = random.Random(base_seed)
+        pair_seeds = rng.sample(range(1_000_000_000, 1_900_000_000), planned_pairs)
+        pairs_init: list[dict[str, Any]] = []
+        for idx, ps in enumerate(pair_seeds):
+            # Alternate which deck is on the play (Seat 0) across pairs
+            pair_pod = [staged_names[0], staged_names[1]] if (idx % 2 == 0) else [staged_names[1], staged_names[0]]
+            pairs_init.append(
+                {
+                    "pair_idx": idx,
+                    "seed": ps,
+                    "pod": pair_pod,
+                    "matched_opening_hands": False,
+                    "matched_kept_hands": False,
+                    "game_a": {"id": f"p{idx:02d}_a", "ai_seat": 0, "status": "pending", "has_replay": False},
+                    "game_b": {"id": f"p{idx:02d}_b", "ai_seat": 1, "status": "pending", "has_replay": False},
+                }
+            )
+
+        bench = BatchBenchSession(
+            bench_id=bid,
+            bench_dir=bdir,
+            pod=staged_names,
+            weight_label=wpath.name,
+            opponent_mode=opponent_mode,
+            opponent_weight_label=opp_label,
+            planned_pairs=planned_pairs,
+            base_seed=base_seed,
+            use_mcts=use_mcts,
+            sims=sims,
+            nn_value_weight=nn_val_w,
+            metagame_mode=metagame_mode,
+            pairs=pairs_init,
+        )
+        with self.lock:
+            self.benchmarks[bid] = bench
+
+        cfg_bundle = {
+            "forge_dir": forge_dir,
+            "stage_dir": stage_dir,
+            "wpath": wpath,
+            "opp_wpath": opp_wpath,
+            "opp_use_mcts": opp_use_mcts,
+            "use_mcts": use_mcts,
+            "deep_think": deep_think,
+            "sims": sims,
+            "attack_sims": attack_sims,
+            "block_sims": block_sims,
+            "stack_sims": stack_sims,
+            "nn_val_w": nn_val_w,
+            "combat_lookahead_1cycle": combat_lookahead_1cycle,
+            "metagame_mode": metagame_mode,
+            "timeout_sec": timeout_sec,
+        }
+        t = threading.Thread(target=self._run_batch_bench_worker, args=(bench, cfg_bundle), daemon=True)
+        t.start()
+        return bench
+
+    def _run_batch_bench_worker(self, bench: BatchBenchSession, cfg: dict[str, Any]) -> None:
+        forge_dir: Path = cfg["forge_dir"]
+        stage_dir: Path = cfg["stage_dir"]
+        wpath: Path = cfg["wpath"]
+        opp_wpath: Path | None = cfg["opp_wpath"]
+        mixed_v9_h2h = bool(opp_wpath is not None and (_manifest_is_v9(wpath) != _manifest_is_v9(opp_wpath)))
+
+        def _extract_initial_hands(audit_path: Path) -> tuple[dict[str, list[str]] | None, dict[str, list[str]] | None]:
+            if not audit_path.is_file():
+                return None, None
+            for ln in audit_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    row = json.loads(ln)
+                except Exception:
+                    continue
+                raw_hands = row.get("hands")
+                openings: dict[str, list[str]] | None = None
+                if isinstance(raw_hands, dict) and len(raw_hands) == 2:
+                    out: dict[str, list[str]] = {}
+                    for k, v in raw_hands.items():
+                        if isinstance(v, list) and v and isinstance(v[0], list):
+                            out[str(k)] = list(v[0])
+                    if len(out) == 2:
+                        openings = out
+                kept_raw = row.get("keptHands")
+                kept = (
+                    {str(k): list(v) for k, v in kept_raw.items()}
+                    if isinstance(kept_raw, dict) and len(kept_raw) == 2
+                    else None
+                )
+                return openings or kept, kept
+            return None, None
+
+        def _run_one_game(pair_idx: int, side_key: str, pair_pod: list[str], seed: int, ai_seat: int) -> dict[str, Any]:
+            gid = f"p{pair_idx:02d}_{side_key}"
+            gdir = bench.bench_dir / gid
+            gdir.mkdir(parents=True, exist_ok=True)
+            with bench._lock:
+                bench.game_dirs[gid] = gdir
+                bench.pairs[pair_idx][f"game_{side_key}"]["status"] = "running"
+
+            spec_file = gdir / "jobs.tsv"
+            cand_spec = f"{'mcts_greedy' if cfg['use_mcts'] else 'policy_greedy'}|{wpath}"
+            opp_spec = (
+                f"{'mcts_greedy' if cfg['opp_use_mcts'] else 'policy_greedy'}|{opp_wpath}"
+                if opp_wpath is not None
+                else "forge"
+            )
+            specs = ["", ""]
+            specs[ai_seat] = cand_spec
+            specs[1 - ai_seat] = opp_spec
+            spec_file.write_text(
+                "\t".join([gid, str(seed), str(ai_seat), "league", str(wpath), ",".join(pair_pod), ";".join(specs)]) + "\n",
+                encoding="utf-8",
+            )
+            replay_jsonl = gdir / "replay.jsonl"
+            audit_file = gdir / "audit.jsonl"
+            games_file = gdir / "games.jsonl"
+            cmd = self._build_mcts_props_and_cmd(
+                stage_dir=stage_dir,
+                staged_names=pair_pod,
+                spec_file=spec_file,
+                audit_file=audit_file,
+                replay_jsonl=replay_jsonl,
+                games_file=games_file,
+                is_constructed=True,
+                use_mcts=cfg["use_mcts"],
+                deep_think=cfg["deep_think"],
+                sims=cfg["sims"],
+                attack_sims=cfg["attack_sims"],
+                block_sims=cfg["block_sims"],
+                stack_sims=cfg["stack_sims"],
+                own_stack_sims=6,
+                end_step_sims=8,
+                upkeep_sims=6,
+                combat_begin_sims=8,
+                opp_lookahead=0.5,
+                nn_val_w=cfg["nn_val_w"],
+                timeout_sec=cfg["timeout_sec"],
+                combat_lookahead_1cycle=cfg["combat_lookahead_1cycle"],
+                metagame_mode=cfg["metagame_mode"],
+                mixed_v9_h2h=mixed_v9_h2h,
+            )
+            log_path = gdir / "forge.log"
+            t0 = time.time()
+            with log_path.open("wb") as log_out:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=resolve_forge_worker_cwd(forge_dir),
+                    env=forge_worker_env(forge_dir),
+                    stdout=log_out,
+                    stderr=subprocess.STDOUT,
+                )
+                with bench._lock:
+                    bench._active_procs.append(proc)
+                try:
+                    deadline = t0 + cfg["timeout_sec"]
+                    timed_out = False
+                    while proc.poll() is None:
+                        if bench._stop_flag:
+                            proc.terminate()
+                            break
+                        if time.time() > deadline:
+                            timed_out = True
+                            proc.terminate()
+                            break
+                        time.sleep(0.2)
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                finally:
+                    with bench._lock:
+                        if proc in bench._active_procs:
+                            bench._active_procs.remove(proc)
+
+            winner_seat: int | None = None
+            turns = 0
+            ending = "timeout" if timed_out else "ended"
+            first_seat: Any = None
+            if games_file.is_file():
+                for ln in games_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        row = json.loads(ln)
+                    except Exception:
+                        continue
+                    ws_p, t_p, end_p, first_p = _parse_forge_game_row(row)
+                    if ws_p is not None:
+                        winner_seat = ws_p
+                    if t_p:
+                        turns = t_p
+                    if first_p is not None:
+                        first_seat = first_p
+                    if end_p:
+                        ending = end_p
+
+            cand_won = (winner_seat == ai_seat) if winner_seat is not None else None
+            natural = winner_seat is not None and ending not in ("timeout", "clock", "error", "stopped")
+            if winner_seat is not None:
+                (gdir / "games_summary.jsonl").write_text(
+                    json.dumps(
+                        {
+                            "id": gid,
+                            "seat": ai_seat,
+                            "win": 1 if cand_won else 0,
+                            "winner_seat": winner_seat,
+                            "turns": turns,
+                            "ending": ending,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            has_replay = replay_jsonl.is_file() and replay_jsonl.stat().st_size > 20
+            openings, kept = _extract_initial_hands(audit_file)
+            res = {
+                "id": gid,
+                "ai_seat": ai_seat,
+                "status": "stopped" if bench._stop_flag else "finished",
+                "winner_seat": winner_seat,
+                "cand_won": cand_won,
+                "natural": natural,
+                "turns": turns,
+                "ending": ending,
+                "first": first_seat,
+                "elapsed_sec": round(time.time() - t0, 1),
+                "has_replay": has_replay,
+            }
+            with bench._lock:
+                bench.pairs[pair_idx][f"game_{side_key}"] = res
+            return {"res": res, "openings": openings, "kept": kept}
+
+        try:
+            for p_idx in range(bench.planned_pairs):
+                if bench._stop_flag:
+                    break
+                pr = bench.pairs[p_idx]
+                seed = int(pr["seed"])
+                pair_pod = list(pr["pod"])
+                out_a = _run_one_game(p_idx, "a", pair_pod, seed, ai_seat=0)
+                if bench._stop_flag:
+                    break
+                out_b = _run_one_game(p_idx, "b", pair_pod, seed, ai_seat=1)
+                same_open = bool(
+                    out_a["openings"]
+                    and out_b["openings"]
+                    and out_a["openings"] == out_b["openings"]
+                    and out_a["res"].get("first") == out_b["res"].get("first")
+                )
+                same_kept = bool(
+                    out_a["kept"]
+                    and out_b["kept"]
+                    and out_a["kept"] == out_b["kept"]
+                    and out_a["res"].get("first") == out_b["res"].get("first")
+                )
+                with bench._lock:
+                    bench.pairs[p_idx]["matched_opening_hands"] = same_open
+                    bench.pairs[p_idx]["matched_kept_hands"] = same_kept
+            with bench._lock:
+                if bench.status == "running":
+                    bench.status = "stopped" if bench._stop_flag else "finished"
+        except Exception as exc:
+            with bench._lock:
+                bench.status = "error"
+                bench.error = str(exc)
+        finally:
+            with bench._lock:
+                bench.finished_at = time.time()
 
     def _run_session_worker(
         self,
@@ -576,15 +1293,13 @@ class StudioState:
                         row = json.loads(ln)
                     except Exception:
                         continue
-                    winner_seat = row.get("winnerSeat")
-                    if winner_seat is None:
-                        winner_seat = row.get("winner_seat")
-                    if winner_seat is not None:
-                        session.winner_seat = int(winner_seat)
+                    ws_p, t_p, end_p, _ = _parse_forge_game_row(row)
+                    if ws_p is not None:
+                        session.winner_seat = ws_p
                         session.ai_won = session.winner_seat == session.ai_seat
-                    if row.get("turns"):
-                        session.turns = max(session.turns, int(row["turns"]))
-                    session.ending = str(row.get("ending") or ("won" if session.winner_seat is not None else "ended"))
+                    if t_p:
+                        session.turns = max(session.turns, t_p)
+                    session.ending = end_p or ("won" if session.winner_seat is not None else "ended")
                     summary_row = {
                         "id": session.session_id,
                         "seat": session.ai_seat,
@@ -645,7 +1360,7 @@ class StudioState:
 
 
 def _make_handler(state: StudioState) -> type[BaseHTTPRequestHandler]:
-    studio_html_bytes = render_studio_html().encode("utf-8")
+    studio_html_bytes = render_studio_html(default_format=state.default_format).encode("utf-8")
 
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -691,7 +1406,13 @@ def _make_handler(state: StudioState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/decks":
-                self._send_json({"decks": list_all_decks(custom_dir=state.custom_decks_dir)})
+                fmt = (qs.get("format") or ["Commander"])[0].strip() or "Commander"
+                self._send_json(
+                    {
+                        "format": "Constructed" if _is_constructed_format(fmt) else "Commander",
+                        "decks": list_all_decks(custom_dir=state.custom_decks_dir, game_format=fmt),
+                    }
+                )
                 return
 
             if path == "/api/weights":
@@ -727,6 +1448,44 @@ def _make_handler(state: StudioState) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 self.wfile.write(img_bytes)
                 return
+
+            if path.startswith("/api/bench/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 3:
+                    bid = parts[2]
+                    bench = state.benchmarks.get(bid)
+                    if not bench:
+                        self._send_json({"error": "未找到该 1v1 批量测试任务"}, status=404)
+                        return
+                    self._send_json({"ok": True, "bench": bench.summary_dict()})
+                    return
+                if len(parts) == 6 and parts[3] == "game":
+                    bid, gid, action = parts[2], parts[4], parts[5]
+                    bench = state.benchmarks.get(bid)
+                    if not bench:
+                        self._send_json({"error": "未找到该 1v1 批量测试任务"}, status=404)
+                        return
+                    bundle = bench.game_replay_bundle(gid)
+                    if not bundle:
+                        self._send_json({"error": "该局暂无复盘数据"}, status=404)
+                        return
+                    if action == "bundle":
+                        self._send_json(bundle)
+                        return
+                    if action == "export-html":
+                        html = render_replay_html(
+                            bundle,
+                            for_artifact=False,
+                            embed_art=True,
+                            art_cache_dir=state.art_cache_dir,
+                        ).encode("utf-8")
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Disposition", f'attachment; filename="{bid}_{gid}_replay.html"')
+                        self.send_header("Content-Length", str(len(html)))
+                        self.end_headers()
+                        self.wfile.write(html)
+                        return
 
             if path.startswith("/api/sessions/"):
                 parts = [p for p in path.split("/") if p]
@@ -779,11 +1538,13 @@ def _make_handler(state: StudioState) -> type[BaseHTTPRequestHandler]:
                     cmd_ov = body.get("commanders")
                     if isinstance(cmd_ov, str):
                         cmd_ov = [x.strip() for x in cmd_ov.split(",") if x.strip()]
+                    fmt = str(body.get("format") or "Commander").strip()
                     saved = save_custom_deck(
                         str(body.get("text") or ""),
                         name=body.get("name"),
                         commander_override=cmd_ov if isinstance(cmd_ov, list) else None,
                         custom_dir=state.custom_decks_dir,
+                        game_format=fmt,
                     )
                     self._send_json({"ok": True, "deck": saved}, status=200)
                     return
@@ -793,10 +1554,12 @@ def _make_handler(state: StudioState) -> type[BaseHTTPRequestHandler]:
                     if not env_info["ready"]:
                         self._send_json({"ok": False, "error": env_info["hint"]}, status=400)
                         return
+                    fmt = str(body.get("format") or "Commander").strip()
                     res = validate_deck_with_forge(
                         str(body.get("deck_id") or ""),
                         Path(env_info["forge_dir"]),
                         custom_dir=state.custom_decks_dir,
+                        game_format=fmt,
                     )
                     self._send_json(res, status=200)
                     return
@@ -874,6 +1637,21 @@ def _make_handler(state: StudioState) -> type[BaseHTTPRequestHandler]:
                     self._send_json({"ok": True, "session": sess.summary_dict()}, status=200)
                     return
 
+                if path == "/api/bench/start":
+                    bench = state.start_batch_bench(body)
+                    self._send_json({"ok": True, "bench": bench.summary_dict()}, status=200)
+                    return
+
+                if path.startswith("/api/bench/") and path.endswith("/stop"):
+                    bid = path.split("/")[3]
+                    bench = state.benchmarks.get(bid)
+                    if not bench:
+                        self._send_json({"error": "批量测试不存在"}, status=404)
+                        return
+                    bench.stop()
+                    self._send_json({"ok": True, "bench": bench.summary_dict()}, status=200)
+                    return
+
                 self._send_json({"error": f"Not found: {path}"}, status=404)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
@@ -881,13 +1659,15 @@ def _make_handler(state: StudioState) -> type[BaseHTTPRequestHandler]:
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
             if path.startswith("/api/decks/"):
                 deck_id = urllib.parse.unquote(path[len("/api/decks/"):])
-                deleted = delete_custom_deck(deck_id, custom_dir=state.custom_decks_dir)
+                fmt = (qs.get("format") or ["Commander"])[0].strip() or "Commander"
+                deleted = delete_custom_deck(deck_id, custom_dir=state.custom_decks_dir, game_format=fmt)
                 if deleted:
                     self._send_json({"ok": True})
                 else:
-                    self._send_json({"ok": False, "error": "仅支持删除自定义导入的套牌（内置预组受保护）。"}, status=400)
+                    self._send_json({"ok": False, "error": "仅支持删除自定义导入的套牌（内置套牌受保护）。"}, status=400)
                 return
             self._send_json({"error": f"Not found: {path}"}, status=404)
 
@@ -937,8 +1717,9 @@ def create_studio_server(
     weights_dir: Path | None = None,
     sessions_dir: Path | None = None,
     art_cache_dir: Path | None = None,
+    default_format: str = "pioneer",
 ) -> tuple[ThreadingHTTPServer, StudioState]:
-    """Instantiate the local MTG Commander AI Web Studio HTTP/SSE server."""
+    """Instantiate the local MTG Pioneer 1v1 & Commander AI Web Studio HTTP/SSE server."""
     state = StudioState(
         forge_dir=forge_dir,
         extra_weights_dirs=extra_weights_dirs,
@@ -946,6 +1727,7 @@ def create_studio_server(
         weights_dir=weights_dir,
         sessions_dir=sessions_dir,
         art_cache_dir=art_cache_dir,
+        default_format=default_format,
     )
     handler = _make_handler(state)
     server = ThreadingHTTPServer((host, port), handler)
@@ -961,8 +1743,9 @@ def serve_studio(
     extra_weights_dirs: list[Path] | None = None,
     gdrive_weight_url: str | None = None,
     open_browser: bool = True,
+    default_format: str = "pioneer",
 ) -> None:
-    """Start the local MTG Commander AI Live Studio web server and block until Ctrl-C."""
+    """Start the local MTG Pioneer 1v1 & Commander AI Live Studio web server and block until Ctrl-C."""
     server = None
     state = None
     last_err: OSError | None = None
@@ -974,6 +1757,7 @@ def serve_studio(
                 port=p,
                 forge_dir=forge_dir,
                 extra_weights_dirs=extra_weights_dirs,
+                default_format=default_format,
             )
             break
         except OSError as exc:
@@ -1002,7 +1786,8 @@ def serve_studio(
     actual_port = server.server_address[1]
     url = f"http://{host}:{actual_port}"
     env = state.check_environment()
-    print(f"[studio] MTG Commander AI Live Studio running at {url}", flush=True)
+    fmt_lbl = "Pioneer 1v1" if state.default_format == "pioneer" else "Commander 4P"
+    print(f"[studio] MTG Pioneer 1v1 & Commander AI Live Studio ({fmt_lbl}) running at {url}", flush=True)
     if env["ready"]:
         print(f"[studio] Forge READY ({env['forge_dir']})", flush=True)
     else:
@@ -1016,10 +1801,17 @@ def serve_studio(
     finally:
         for s in list(state.sessions.values()):
             s.stop()
+        for b in list(state.benchmarks.values()):
+            b.stop()
         server.server_close()
 
 
-def render_studio_html(*, for_artifact: bool = False, demo_bundle_json: str = "null") -> str:
+def render_studio_html(
+    *,
+    for_artifact: bool = False,
+    demo_bundle_json: str = "null",
+    default_format: str = "pioneer",
+) -> str:
     """Render the standalone MTG Commander AI Live Experiment Studio web application HTML."""
     tailwind_tag = (
         '<script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>\n'
@@ -1050,12 +1842,14 @@ def render_studio_html(*, for_artifact: bool = False, demo_bundle_json: str = "n
     theme_btn = "" if for_artifact else '<button id="themeBtn" class="tb-btn">🌓 明暗</button>'
     is_preview = "true" if for_artifact else "false"
 
+    default_fmt_js = json.dumps("pioneer" if _is_constructed_format(default_format) else "commander")
+
     tpl = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>MTG Commander AI — 实时牌桌推演实验台 (Local Studio)</title>
+  <title>MTG Pioneer 1v1 &amp; MTG Commander AI — 实时可视化测试运行平台 (Local Studio)</title>
   __TAILWIND_TAG__<style>
 __FALLBACK_VARS__  * { box-sizing: border-box; }
   .tb-btn { border: 1px solid var(--border); background: var(--card); color: var(--foreground); border-radius: 8px; padding: 5px 10px; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: border-color .15s, background .15s; white-space: nowrap; }
@@ -1063,11 +1857,20 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
   .tb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .tb-btn-pri { border: 1px solid var(--primary); background: var(--primary); color: var(--primary-foreground); font-weight: 700; }
   .tb-btn-go { border: 1px solid #15803d; background: #15803d; color: #ffffff; font-weight: 700; }
+  .tb-btn-bench { border: 1px solid #7c3aed; background: #7c3aed; color: #ffffff; font-weight: 700; }
   .tb-btn-stop { border: 1px solid #dc2626; background: #dc2626; color: #ffffff; font-weight: 700; }
   .tb-btn-on { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 18%, var(--card)); font-weight: 700; }
   .inp { width: 100%; background: var(--background); color: var(--foreground); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; font-size: 12px; }
   .panel { background: var(--card); border: 1px solid var(--border); border-radius: 11px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
   .bar-track { background: color-mix(in srgb, var(--foreground) 12%, transparent); }
+  .fmt-pill { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: var(--background); }
+  .fmt-pill button { border: none; background: transparent; color: var(--muted-foreground); padding: 4px 10px; font-size: 12px; font-weight: 700; cursor: pointer; }
+  .fmt-pill button.active { background: var(--primary); color: var(--primary-foreground); }
+  .hp-track { width: 92px; height: 8px; border-radius: 999px; background: color-mix(in srgb, var(--foreground) 14%, transparent); overflow: hidden; }
+  .hp-fill { height: 100%; border-radius: 999px; transition: width .2s ease; }
+  .bench-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .bench-tbl th, .bench-tbl td { border-bottom: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+  .bench-tbl th { color: var(--muted-foreground); font-weight: 700; background: var(--background); }
 
   /* Live Indicator Pulse */
   @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
@@ -1142,12 +1945,16 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
   <div class="panel" style="padding:9px 13px;gap:7px;">
     <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-        <span style="font-size:16px;font-weight:800;">🧪 MTG Commander AI · 实时推演实验台</span>
+        <span id="appTitle" style="font-size:16px;font-weight:800;">⚔️ MTG AI · 先驱 1v1 &amp; 指挥官可视化测试台</span>
+        <div class="fmt-pill" role="group" aria-label="赛制切换">
+          <button id="fmtBtnPioneer" class="active" title="Pioneer 1v1 (20 血 · 60 张 · 支持换边基准测试与 AI 内战)">⚔️ 先驱 1v1</button>
+          <button id="fmtBtnCommander" title="Commander 4P (40 血 · 100 张 · 4 人多人指挥官)">👑 指挥官 4P</button>
+        </div>
         <span id="envBadge" style="font-size:12px;padding:2px 9px;border-radius:999px;font-weight:700;background:#475569;color:#ffffff;">检测环境中...</span>
         <span id="liveStatusBadge" style="display:none;font-size:12px;padding:2px 9px;border-radius:999px;font-weight:700;align-items:center;gap:6px;"></span>
       </div>
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
-        <button id="toggleSetupBtn" class="tb-btn tb-btn-on">⚙️ 实验配置面板</button>
+        <button id="toggleSetupBtn" class="tb-btn tb-btn-on">⚙️ 测试配置面板</button>
         <button id="followBtn" class="tb-btn tb-btn-on" title="实时推演时自动跳到最新一步">🔴 自动跟随最新步</button>
         <button id="exportHtmlBtn" class="tb-btn" disabled>💾 下载离线复盘 HTML</button>
         <button id="exportMdBtn" class="tb-btn tb-btn-pri">📋 导出评审报告</button>
@@ -1168,37 +1975,42 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
     </div>
   </div>
 
-  <!-- Collapsible Experiment Setup Panel (Weights + 4-Seat Pod + Moxfield/Custom Deck Importer + Launch!) -->
+  <!-- Collapsible Experiment Setup Panel (Weights + 1v1/4P Matchup + Custom Deck Importer) -->
   <div id="setupPanel" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:10px;">
-    <!-- Card 1: Google Drive & Local Model Weights -->
+    <!-- Card 1: Cloud & Local Model Weights -->
     <div class="panel">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-        <strong style="font-size:13px;">1️⃣ 模型权重（自动拉取最新）</strong>
+        <strong style="font-size:13px;">1️⃣ 模型权重（自动追踪 V9 / V8.2 最新）</strong>
         <div style="display:flex;gap:5px;">
-          <button id="syncNowBtn" class="tb-btn tb-btn-pri" style="padding:2px 8px;" title="立即从已保存的 Google Drive 链接拉取最新权重">☁️ 同步最新</button>
+          <button id="syncNowBtn" class="tb-btn tb-btn-pri" style="padding:2px 8px;" title="立即从云端同步最新权重">☁️ 同步最新</button>
           <button id="refreshWeightsBtn" class="tb-btn" style="padding:2px 7px;">🔄 刷新</button>
         </div>
       </div>
-      <label style="font-size:12px;color:var(--muted-foreground);">当前实验 AI 权重（自动显示 Iter 轮次与验证胜率）：</label>
+      <label style="font-size:12px;color:var(--muted-foreground);">候选 AI 模型权重（自动识别 V9 先驱 / V8.2 / Iter 轮次）：</label>
       <select id="weightSelect" class="inp"></select>
       <div id="weightMeta" style="font-size:12px;color:var(--muted-foreground);"></div>
 
       <div style="border-top:1px dashed var(--border);padding-top:7px;display:flex;flex-direction:column;gap:6px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
-          <span style="font-size:12px;font-weight:700;">☁️ 云端自动追新源</span>
+          <span style="font-size:12px;font-weight:700;">☁️ 云端一键拉取</span>
           <select id="syncSourceSelect" class="inp" style="width:auto;padding:3px 7px;font-size:12px;">
-            <option value="github_release" selected>🐙 GitHub Release（推荐·自动追 V8.2）</option>
+            <option value="github_release" selected>🐙 GitHub Release（推荐）</option>
             <option value="gdrive">📁 Google Drive 分享链接</option>
           </select>
         </div>
 
         <div id="ghSyncBox" style="display:flex;flex-direction:column;gap:5px;">
-          <div style="display:flex;gap:5px;">
-            <input id="ghRepoInput" class="inp" style="flex:1.4;" placeholder="owner/repo (如 ice-world/mtg-alphazero)" />
-            <input id="ghTagInput" class="inp" style="flex:0.8;" placeholder="v0.3.0" />
-            <button id="ghSyncBtn" class="tb-btn tb-btn-pri">同步最新</button>
+          <div style="display:flex;gap:4px;flex-wrap:wrap;">
+            <button type="button" class="tb-btn" data-gh-preset="pioneer-v9-latest" style="padding:2px 7px;">⚡ V9 最新</button>
+            <button type="button" class="tb-btn" data-gh-preset="pioneer-v8-baseline" style="padding:2px 7px;">📊 V8.2 基线</button>
+            <button type="button" class="tb-btn" data-gh-preset="v0.3.0" style="padding:2px 7px;">👑 EDH V8</button>
           </div>
-          <input id="ghTokenInput" type="password" class="inp" placeholder="可选 GitHub PAT（本机 git/gh 已登录可留空，自动免密复用）" autocomplete="off" />
+          <div style="display:flex;gap:5px;">
+            <input id="ghRepoInput" class="inp" style="flex:1.3;" placeholder="owner/repo (如 ice-world/mtg-alphazero)" />
+            <input id="ghTagInput" class="inp" style="flex:0.9;" placeholder="pioneer-v9-latest" />
+            <button id="ghSyncBtn" class="tb-btn tb-btn-pri">拉取</button>
+          </div>
+          <input id="ghTokenInput" type="password" class="inp" placeholder="可选 GitHub PAT（本机 git/gh 已登录可留空）" autocomplete="off" />
         </div>
 
         <div id="gdriveSyncBox" style="display:none;flex-direction:column;gap:5px;">
@@ -1211,13 +2023,13 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:12px;">
           <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
             <input id="autoSyncChk" type="checkbox" checked style="accent-color:var(--primary);" />
-            <span>打开网页 / 每10分钟 / 开局前自动拉取最新权重</span>
+            <span>打开 / 每10分钟 / 开局前自动追新</span>
           </label>
           <span id="syncMetaLine" style="color:var(--muted-foreground);"></span>
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <label class="tb-btn" style="flex:1;justify-content:center;">
-            📤 或直接上传本机 .json / .zip(V5/V7/V8 ONNX) / .pt 权重
+            📤 上传本机 .json / .zip(V9/V8 ONNX) / .pt 权重
             <input id="weightFileInput" type="file" accept=".json,.zip,.pt" style="display:none;" />
           </label>
         </div>
@@ -1225,13 +2037,43 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
       </div>
     </div>
 
-    <!-- Card 2: 4-Seat Commander Pod + Launch Parameters -->
+    <!-- Card 2: Matchup & Runner Controls (Pioneer 1v1 OR Commander 4P) -->
     <div class="panel">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-        <strong style="font-size:13px;">2️⃣ 4 人指挥官牌桌配置与推演参数</strong>
-        <button id="randomPodBtn" class="tb-btn" style="padding:2px 8px;">🎲 随机 4 套</button>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+        <strong id="podCardTitle" style="font-size:13px;">2️⃣ 先驱 1v1 对战与换边基准测试</strong>
+        <div style="display:flex;gap:5px;">
+          <button id="swapSidesBtn" class="tb-btn" style="padding:2px 8px;" title="交换 Seat 0 先手与 Seat 1 后手套牌">🔄 互换先后手</button>
+          <button id="randomPodBtn" class="tb-btn" style="padding:2px 8px;">🎲 随机对局</button>
+        </div>
       </div>
       <div id="podSelectors" style="display:flex;flex-direction:column;gap:5px;"></div>
+
+      <!-- 1v1 Opponent Mode (ForgeDefault vs AI-vs-AI H2H) -->
+      <div id="pioneerOppBox" style="border-top:1px dashed var(--border);padding-top:6px;display:flex;flex-direction:column;gap:5px;font-size:12px;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <label style="display:flex;flex-direction:column;gap:3px;">
+            <span>对手控制器</span>
+            <select id="oppModeSelect" class="inp">
+              <option value="forge" selected>🤖 Forge Default（规则基线）</option>
+              <option value="ai">⚔️ 模型内战（AI vs AI H2H）</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;">
+            <span>情报视野（Determinizer）</span>
+            <select id="metaModeSelect" class="inp">
+              <option value="none" selected>🌍 Open-World 盲测（推荐）</option>
+              <option value="train">📚 Train 公开环境先验</option>
+            </select>
+          </label>
+        </div>
+        <div id="oppAiRow" style="display:none;grid-template-columns:1.5fr 0.9fr;gap:6px;">
+          <select id="oppWeightSelect" class="inp"></select>
+          <select id="oppMctsSelect" class="inp">
+            <option value="mcts" selected>🔍 对手开 MCTS</option>
+            <option value="policy">⚡ 对手纯策略</option>
+          </select>
+        </div>
+      </div>
 
       <div style="border-top:1px dashed var(--border);padding-top:7px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;font-size:12px;">
         <label style="display:flex;flex-direction:column;gap:3px;">
@@ -1243,50 +2085,99 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
           </select>
         </label>
         <label style="display:flex;flex-direction:column;gap:3px;">
-          <span>牌局随机种子 (Seed)</span>
+          <span>随机种子 (Seed)</span>
           <div style="display:flex;gap:4px;">
-            <input id="seedInput" type="number" class="inp" value="20261205" />
+            <input id="seedInput" type="number" class="inp" value="20261211" />
             <button id="randSeedBtn" class="tb-btn" title="随机种子">🎲</button>
           </div>
         </label>
         <label style="display:flex;flex-direction:column;gap:3px;">
-          <span>MCTS 模拟次数：<strong id="simsVal">16</strong></span>
-          <input id="simsRange" type="range" min="4" max="64" step="2" value="16" style="accent-color:var(--primary);" />
+          <span>MCTS 模拟次数：<strong id="simsVal">32</strong></span>
+          <input id="simsRange" type="range" min="4" max="64" step="2" value="32" style="accent-color:var(--primary);" />
         </label>
         <label style="display:flex;flex-direction:column;gap:3px;">
-          <span>NN 价值权重：<strong id="nnwVal">0.20</strong></span>
-          <input id="nnwRange" type="range" min="0" max="0.60" step="0.05" value="0.20" style="accent-color:var(--primary);" />
+          <span>NN 价值权重：<strong id="nnwVal">0.65</strong></span>
+          <input id="nnwRange" type="range" min="0" max="1.00" step="0.05" value="0.65" style="accent-color:var(--primary);" />
         </label>
       </div>
 
-      <div style="display:flex;gap:7px;margin-top:auto;">
-        <button id="startLiveBtn" class="tb-btn tb-btn-go" style="flex:1;justify-content:center;padding:8px 12px;font-size:13px;">▶ 开始实时推演</button>
-        <button id="stopLiveBtn" class="tb-btn tb-btn-stop" style="display:none;padding:8px 12px;font-size:13px;">⏹ 停止</button>
+      <label id="combatLookaheadRow" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+        <input id="combatLookaheadChk" type="checkbox" checked style="accent-color:var(--primary);" />
+        <span>🛡️ 开启 V9 1-Cycle 战斗前瞻（攻防后自动推演对手反攻）</span>
+      </label>
+
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;">
+        <button id="startLiveBtn" class="tb-btn tb-btn-go" style="flex:1.2;justify-content:center;padding:8px 10px;font-size:13px;">▶ 单局实时观战</button>
+        <button id="stopLiveBtn" class="tb-btn tb-btn-stop" style="display:none;padding:8px 10px;font-size:13px;">⏹ 停止</button>
+        <div id="benchLaunchGroup" style="display:flex;gap:5px;flex:1.3;">
+          <select id="benchPairsSelect" class="inp" style="width:auto;padding:5px 7px;font-size:12px;">
+            <option value="2">2 对 (4局)</option>
+            <option value="4" selected>4 对 (8局)</option>
+            <option value="6">6 对 (12局)</option>
+            <option value="10">10 对 (20局)</option>
+          </select>
+          <button id="startBenchBtn" class="tb-btn tb-btn-bench" style="flex:1;justify-content:center;padding:8px 10px;font-size:13px;">🧪 批量换边测试</button>
+        </div>
       </div>
       <div id="launchMsg" class="msg-box" style="display:none;"></div>
     </div>
 
-    <!-- Card 3: Moxfield / Archidekt / Custom Deck Importer -->
+    <!-- Card 3: Moxfield / MTGGoldfish / Archidekt / Custom Deck Importer -->
     <div class="panel">
       <div style="display:flex;align-items:center;justify-content:space-between;">
-        <strong style="font-size:13px;">3️⃣ 导入自组套牌（Moxfield / Archidekt / 文本）</strong>
+        <strong id="deckImporterTitle" style="font-size:13px;">3️⃣ 导入 60 张先驱套牌（MTGGoldfish / Moxfield / 文本）</strong>
         <span id="customDeckCount" style="font-size:12px;color:var(--muted-foreground);"></span>
       </div>
       <div style="display:flex;gap:6px;">
         <input id="deckUrlInput" class="inp" placeholder="粘贴 Moxfield 或 Archidekt 套牌链接..." />
         <button id="fetchUrlBtn" class="tb-btn tb-btn-pri">解析链接</button>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-        <input id="deckNameInput" class="inp" placeholder="套牌名称（留空自动取指挥官名）" />
-        <input id="deckCmdInput" class="inp" placeholder="手动指定指挥官（可选，拍档用逗号分隔）" />
+      <div id="deckMetaInputs" style="display:grid;grid-template-columns:1fr;gap:6px;">
+        <input id="deckNameInput" class="inp" placeholder="套牌名称（如 My_Boros_Burn）" />
+        <input id="deckCmdInput" class="inp" style="display:none;" placeholder="手动指定指挥官（可选，拍档用逗号分隔）" />
       </div>
-      <textarea id="deckTextInput" rows="4" class="inp" placeholder="或直接从 Moxfield 点击 Export → Copy for MTGO/Text 粘贴在此（支持 1 Sol Ring (CMR) 337 *F*、[Commander]、[Main] 等格式）..."></textarea>
+      <textarea id="deckTextInput" rows="4" class="inp" placeholder="直接粘贴 MTGGoldfish / Arena / MTGO / Moxfield 60 张牌表（如 4 Monastery Swiftspear, 4 Lightning Strike, 20 Mountain...）"></textarea>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <button id="saveDeckBtn" class="tb-btn tb-btn-pri" style="flex:1;justify-content:center;">💾 解析并导入套牌库</button>
         <button id="loadSampleDeckBtn" class="tb-btn">填入示例牌表</button>
       </div>
       <div id="deckImportMsg" class="msg-box" style="display:none;"></div>
       <div id="customDeckList" style="display:flex;flex-wrap:wrap;gap:5px;"></div>
+    </div>
+  </div>
+
+  <!-- Live 1v1 Swap-Sides Benchmark Panel -->
+  <div id="benchPanel" class="panel" style="display:none;border-color:#7c3aed;">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+        <strong style="font-size:14px;">🧪 1v1 镜像换边基准测试（Swap-Sides Duplicate Bridge）</strong>
+        <span id="benchStatusBadge" style="font-size:12px;padding:2px 9px;border-radius:999px;font-weight:700;background:#7c3aed;color:#ffffff;">运行中...</span>
+        <span id="benchMatchupMeta" style="font-size:12px;color:var(--muted-foreground);"></span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button id="stopBenchBtn" class="tb-btn tb-btn-stop" style="display:none;">⏹ 停止批量测试</button>
+        <button id="closeBenchBtn" class="tb-btn">✕ 收起</button>
+      </div>
+    </div>
+    <div class="bar-track" style="height:8px;border-radius:999px;overflow:hidden;">
+      <div id="benchProgressBar" style="height:100%;width:0%;background:#7c3aed;transition:width .25s ease;"></div>
+    </div>
+    <div id="benchStatsGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:7px;"></div>
+    <div style="overflow-x:auto;">
+      <table class="bench-tbl">
+        <thead>
+          <tr>
+            <th>对局组</th>
+            <th>Seed</th>
+            <th>阵容 (先手 vs 后手)</th>
+            <th>Game A (AI 先手 S0)</th>
+            <th>Game B (AI 后手 S1)</th>
+            <th>配对结果</th>
+            <th>同起手/同保留</th>
+          </tr>
+        </thead>
+        <tbody id="benchPairsBody"></tbody>
+      </table>
     </div>
   </div>
 
@@ -1297,7 +2188,7 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
       <svg class="arrow-layer" id="arrowSvg"></svg>
 
       <div style="position:relative;z-index:2;background:color-mix(in srgb, var(--card) 96%, transparent);border:1px solid var(--border);border-left:4px solid var(--primary);border-radius:9px;padding:8px 12px;display:flex;flex-direction:column;gap:5px;">
-        <div id="commentaryBox" style="font-size:13px;line-height:1.5;">👋 在上方选好 <strong>Google Drive 权重</strong> 与 <strong>4 套牌</strong>，点击「<strong>▶ 开始实时推演</strong>」即可在下方牌桌实时观看 AI 边计算边打牌！</div>
+        <div id="commentaryBox" style="font-size:13px;line-height:1.5;">👋 在上方选好 <strong>模型权重</strong> 与 <strong>对局套牌</strong>，点击「<strong>▶ 单局实时观战</strong>」实时观看 AI 思考，或点击「<strong>🧪 批量换边测试</strong>」一键跑完多组镜像对局并随时点开任意一局复盘！</div>
         <div id="deltaStrip" style="display:none;flex-wrap:wrap;align-items:center;gap:5px;padding-top:4px;border-top:1px dashed var(--border);"></div>
       </div>
 
@@ -1390,6 +2281,7 @@ __FALLBACK_VARS__  * { box-sizing: border-box; }
 <script>
 const IS_PREVIEW = __IS_PREVIEW__;
 const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
+const DEFAULT_FORMAT = __DEFAULT_FORMAT__;
 
 (function() {
   const SEAT_COLORS = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)'];
@@ -1406,11 +2298,19 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     'Haste': '💨敏捷', 'Menace': '👁️威慑', 'Indestructible': '✨不灭', 'Hexproof': '🔒辟邪', 'Reach': '🏹延势'
   };
 
+  let currentFormat = (DEFAULT_FORMAT === 'commander') ? 'commander' : 'pioneer';
   let decks = [];
   let weights = [];
-  let selectedPod = ['ArmForBattle', 'ElvenEmpire', 'ReapTheTides', 'SneakAttack'];
+  let selectedPodByFmt = {
+    pioneer: ['GruulVehicles', 'SelesnyaAngels'],
+    commander: ['ArmForBattle', 'ElvenEmpire', 'ReapTheTides', 'SneakAttack'],
+  };
+  let selectedPod = [...selectedPodByFmt[currentFormat]];
   let selectedAiSeat = 0;
   let currentSessionId = null;
+  let currentExportUrl = null;
+  let currentBenchId = null;
+  let benchPollTimer = null;
   let evtSource = null;
   let liveRunning = false;
   let autoFollow = true;
@@ -1422,7 +2322,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   let playTimer = null;
   let previewStreamTimer = null;
 
-  let game = { game_id: 'idle', seed: 20261205, subject_seat: 0, model: '', pod: selectedPod, card_db: {}, steps: [], turns: 0, winner_seat: null, ai_won: null };
+  let game = { game_id: 'idle', seed: 20261211, subject_seat: 0, model: '', pod: selectedPod, card_db: {}, steps: [], turns: 0, winner_seat: null, ai_won: null };
   let cursor = 0;
   const reviews = {};
 
@@ -1440,6 +2340,55 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
 
   const themeBtn = $('themeBtn');
   if (themeBtn) themeBtn.onclick = () => document.documentElement.classList.toggle('light');
+
+  function applyFormatUi(fmt, reloadDecks) {
+    currentFormat = (fmt === 'commander') ? 'commander' : 'pioneer';
+    const isP = currentFormat === 'pioneer';
+    $('fmtBtnPioneer').classList.toggle('active', isP);
+    $('fmtBtnCommander').classList.toggle('active', !isP);
+    selectedPod = [...selectedPodByFmt[currentFormat]];
+    if (selectedAiSeat >= (isP ? 2 : 4)) selectedAiSeat = 0;
+    $('podCardTitle').textContent = isP ? '2️⃣ 先驱 1v1 对战与换边基准测试' : '2️⃣ 4 人指挥官牌桌配置与推演参数';
+    $('swapSidesBtn').style.display = isP ? 'inline-flex' : 'none';
+    $('randomPodBtn').textContent = isP ? '🎲 随机对局' : '🎲 随机 4 套';
+    $('pioneerOppBox').style.display = isP ? 'flex' : 'none';
+    $('combatLookaheadRow').style.display = isP ? 'inline-flex' : 'none';
+    $('benchLaunchGroup').style.display = isP ? 'flex' : 'none';
+    $('startLiveBtn').textContent = isP ? '▶ 单局实时观战' : '▶ 开始实时推演';
+    $('deckImporterTitle').textContent = isP
+      ? '3️⃣ 导入 60 张先驱套牌（MTGGoldfish / Moxfield / 文本）'
+      : '3️⃣ 导入指挥官套牌（Moxfield / Archidekt / 文本）';
+    $('deckCmdInput').style.display = isP ? 'none' : 'block';
+    $('deckMetaInputs').style.gridTemplateColumns = isP ? '1fr' : '1fr 1fr';
+    $('deckNameInput').placeholder = isP ? '套牌名称（如 My_Boros_Burn）' : '套牌名称（留空自动取指挥官名）';
+    $('deckTextInput').placeholder = isP
+      ? '直接粘贴 MTGGoldfish / Arena / MTGO / Moxfield 60 张牌表（如 4 Monastery Swiftspear, 4 Lightning Strike, 20 Mountain...）'
+      : '或直接从 Moxfield 点击 Export → Copy for MTGO/Text 粘贴在此（支持 1 Sol Ring (CMR) 337 *F*、[Commander]、[Main] 等格式）...';
+    if (isP) {
+      $('simsRange').value = '32'; $('simsVal').textContent = '32';
+      const curW = weights.find(w => w.path === $('weightSelect').value);
+      const defNnw = (curW && curW.is_v9 === false) ? '0.35' : '0.65';
+      $('nnwRange').value = defNnw; $('nnwVal').textContent = defNnw;
+    } else {
+      $('simsRange').value = '16'; $('simsVal').textContent = '16';
+      $('nnwRange').value = '0.20'; $('nnwVal').textContent = '0.20';
+    }
+    if (reloadDecks) loadDecks();
+  }
+
+  $('fmtBtnPioneer').onclick = () => { if (currentFormat !== 'pioneer') applyFormatUi('pioneer', true); };
+  $('fmtBtnCommander').onclick = () => { if (currentFormat !== 'commander') applyFormatUi('commander', true); };
+
+  $('oppModeSelect').onchange = () => {
+    $('oppAiRow').style.display = $('oppModeSelect').value === 'ai' ? 'grid' : 'none';
+  };
+  $('swapSidesBtn').onclick = () => {
+    if (currentFormat !== 'pioneer' || selectedPod.length < 2) return;
+    selectedPod = [selectedPod[1], selectedPod[0]];
+    selectedPodByFmt.pioneer = [...selectedPod];
+    selectedAiSeat = 1 - selectedAiSeat;
+    renderPodSelectors();
+  };
 
   $('toggleSetupBtn').onclick = () => {
     setupVisible = !setupVisible;
@@ -1466,7 +2415,10 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   $('mctsModeSelect').onchange = () => {
     const v = $('mctsModeSelect').value;
     if (v === 'deep') { $('simsRange').value = '48'; $('simsVal').textContent = '48'; }
-    else if (v === 'standard' && Number($('simsRange').value) > 32) { $('simsRange').value = '16'; $('simsVal').textContent = '16'; }
+    else if (v === 'standard') {
+      const def = currentFormat === 'pioneer' ? '32' : '16';
+      $('simsRange').value = def; $('simsVal').textContent = def;
+    }
   };
   $('nnwRange').oninput = () => { $('nnwVal').textContent = Number($('nnwRange').value).toFixed(2); };
   $('randSeedBtn').onclick = () => { $('seedInput').value = String(Math.floor(100000 + Math.random() * 89999999)); };
@@ -1480,28 +2432,53 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   }
 
   function renderPodSelectors() {
-    const groups = { custom: '⭐ 自定义导入套牌', dev: '🧪 Dev 验证预组 (4)', train: '📚 Train 预组 (30)', transfer: '🏆 Transfer 测试预组 (4)', precon: '其他预组' };
+    const isP = currentFormat === 'pioneer';
+    const nSeats = isP ? 2 : 4;
+    const groups = isP
+      ? { custom: '⭐ 自定义导入套牌', dev: '🧪 Dev 验证套牌 (2)', transfer: '🏆 Transfer 盲测套牌 (4 · T1/T2/T3)', train: '📚 Train 训练套牌 (10)', pioneer: '其他先驱套牌' }
+      : { custom: '⭐ 自定义导入套牌', dev: '🧪 Dev 验证预组 (4)', train: '📚 Train 预组 (30)', transfer: '🏆 Transfer 测试预组 (4)', precon: '其他预组' };
     const byGroup = {};
-    for (const d of decks) { const g = d.split || 'precon'; if (!byGroup[g]) byGroup[g] = []; byGroup[g].push(d); }
+    for (const d of decks) { const g = d.split || (isP ? 'pioneer' : 'precon'); if (!byGroup[g]) byGroup[g] = []; byGroup[g].push(d); }
     const optsHtml = Object.entries(groups).filter(([k]) => (byGroup[k] || []).length).map(([k, label]) =>
-      `<optgroup label="${label}">` + byGroup[k].map(d => `<option value="${esc(d.id)}">${esc(d.id)}${d.commanders && d.commanders[0] ? ' · 👑 ' + esc(d.commanders[0]) : ''}</option>`).join('') + '</optgroup>'
+      `<optgroup label="${label}">` + byGroup[k].map(d => {
+        const suffix = isP
+          ? (d.tier ? ` [${d.tier}]` : '') + (d.total_count ? ` (${d.total_count}张)` : '')
+          : (d.commanders && d.commanders[0] ? ' · 👑 ' + d.commanders[0] : '');
+        return `<option value="${esc(d.id)}">${esc(d.id)}${esc(suffix)}</option>`;
+      }).join('') + '</optgroup>'
     ).join('');
 
-    $('podSelectors').innerHTML = [0, 1, 2, 3].map(s => `
-      <div style="display:flex;align-items:center;gap:6px;">
-        <button data-ai-seat="${s}" class="tb-btn ${s === selectedAiSeat ? 'tb-btn-pri' : ''}" style="padding:4px 7px;min-width:68px;justify-content:center;" title="设为 AI 控制席位">${s === selectedAiSeat ? '🤖 AI S' + s : 'Forge S' + s}</button>
-        <select data-pod-seat="${s}" class="inp" style="flex:1;">${optsHtml}</select>
-      </div>
-    `).join('');
+    const seatIdxs = isP ? [0, 1] : [0, 1, 2, 3];
+    const oppMode = $('oppModeSelect').value;
+    $('podSelectors').innerHTML = seatIdxs.map(s => {
+      const seatTag = isP ? (s === 0 ? '先手' : '后手') : ('S' + s);
+      const isAiBtn = s === selectedAiSeat;
+      const btnText = isP
+        ? (isAiBtn ? `🤖 AI ${seatTag}` : (oppMode === 'ai' ? `⚔️ 对手AI ${seatTag}` : `Forge ${seatTag}`))
+        : (isAiBtn ? `🤖 AI S${s}` : `Forge S${s}`);
+      return `
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button data-ai-seat="${s}" class="tb-btn ${isAiBtn ? 'tb-btn-pri' : ''}" style="padding:4px 7px;min-width:${isP ? '92px' : '68px'};justify-content:center;" title="设为候选 AI 控制席位">${btnText}</button>
+          <select data-pod-seat="${s}" class="inp" style="flex:1;">${optsHtml}</select>
+        </div>
+      `;
+    }).join('');
 
-    [0, 1, 2, 3].forEach(s => {
+    while (selectedPod.length < nSeats) selectedPod.push((decks[selectedPod.length] && decks[selectedPod.length].id) || '');
+    selectedPod = selectedPod.slice(0, nSeats);
+
+    seatIdxs.forEach(s => {
       const sel = $('podSelectors').querySelector(`select[data-pod-seat="${s}"]`);
       if (sel) {
         if (decks.some(d => d.id === selectedPod[s])) sel.value = selectedPod[s];
         else if (decks[s]) { selectedPod[s] = decks[s].id; sel.value = decks[s].id; }
-        sel.onchange = () => { selectedPod[s] = sel.value; };
+        sel.onchange = () => {
+          selectedPod[s] = sel.value;
+          selectedPodByFmt[currentFormat] = [...selectedPod];
+        };
       }
     });
+    selectedPodByFmt[currentFormat] = [...selectedPod];
     $('podSelectors').querySelectorAll('button[data-ai-seat]').forEach(btn => {
       btn.onclick = () => { selectedAiSeat = Number(btn.dataset.aiSeat); renderPodSelectors(); };
     });
@@ -1517,15 +2494,15 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
       </span>
     `).join('');
     $('customDeckList').querySelectorAll('button[data-use-deck]').forEach(b => {
-      b.onclick = () => { selectedPod[selectedAiSeat] = b.dataset.useDeck; renderPodSelectors(); };
+      b.onclick = () => { selectedPod[selectedAiSeat] = b.dataset.useDeck; selectedPodByFmt[currentFormat] = [...selectedPod]; renderPodSelectors(); };
     });
     $('customDeckList').querySelectorAll('button[data-val-deck]').forEach(b => {
       b.onclick = async () => {
-        showMsg('deckImportMsg', `⏳ 正在调用 Forge 校验 ${esc(b.dataset.valDeck)} 的全部牌名...`, false);
+        showMsg('deckImportMsg', `⏳ 正在调用 Forge (${isP ? 'Constructed' : 'Commander'}) 校验 ${esc(b.dataset.valDeck)}...`, false);
         try {
-          const r = await fetch('/api/decks/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deck_id: b.dataset.valDeck }) });
+          const r = await fetch('/api/decks/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deck_id: b.dataset.valDeck, format: currentFormat }) });
           const j = await r.json();
-          if (j.ok) showMsg('deckImportMsg', `✅ Forge 校验通过：<strong>${esc(b.dataset.valDeck)}</strong>（成功加载 ${j.loaded_entries} 张卡牌，可直接推演！）`, false);
+          if (j.ok) showMsg('deckImportMsg', `✅ Forge 校验通过：<strong>${esc(b.dataset.valDeck)}</strong>（成功加载 ${j.loaded_entries} 张卡牌，可直接测试！）`, false);
           else showMsg('deckImportMsg', `❌ Forge 校验未通过：${esc(j.error || j.stderr_tail || '未知错误')}`, true);
         } catch (err) { showMsg('deckImportMsg', '❌ ' + esc(err.message), true); }
       };
@@ -1533,7 +2510,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     $('customDeckList').querySelectorAll('button[data-del-deck]').forEach(b => {
       b.onclick = async () => {
         if (IS_PREVIEW) { decks = decks.filter(x => x.id !== b.dataset.delDeck); renderPodSelectors(); return; }
-        await fetch('/api/decks/' + encodeURIComponent(b.dataset.delDeck), { method: 'DELETE' });
+        await fetch('/api/decks/' + encodeURIComponent(b.dataset.delDeck) + '?format=' + encodeURIComponent(currentFormat), { method: 'DELETE' });
         await loadDecks();
       };
     });
@@ -1542,8 +2519,8 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   let syncCfg = {
     source_type: 'github_release',
     github_repo: 'ice-world/mtg-alphazero',
-    github_tag: 'v0.3.0',
-    github_asset: 'champion_v8_onnx.zip',
+    github_tag: 'pioneer-v9-latest',
+    github_asset: 'champion_v5_onnx.zip',
     has_github_token: false,
     github_auth_ready: false,
     github_auth_source: 'none',
@@ -1591,7 +2568,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
       const authTag = syncCfg.github_auth_ready
         ? (syncCfg.github_auth_source === 'saved' ? ' · 已存PAT' : ' · 本机免密')
         : '';
-      line.textContent = `🐙 ${syncCfg.github_tag || 'v0.3.0'}${itStr}${authTag}${tmStr}`;
+      line.textContent = `🐙 ${syncCfg.github_tag || 'pioneer-v9-latest'}${itStr}${authTag}${tmStr}`;
     } else if (syncCfg.gdrive_url) {
       line.textContent = `☁️ Drive 已绑定${itStr}${tmStr}`;
     } else {
@@ -1601,23 +2578,40 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
 
   function renderWeightsList(selectPath) {
     const sel = $('weightSelect');
+    const oppSel = $('oppWeightSelect');
+    const prevOpp = oppSel ? oppSel.value : '';
     if (!weights.length) {
-      sel.innerHTML = '<option value="">（尚未发现权重，请点击「同步最新」或上传）</option>';
+      sel.innerHTML = '<option value="">（尚未发现权重，请点击「⚡ V9 最新」同步或上传）</option>';
+      if (oppSel) oppSel.innerHTML = '<option value="">（无可用对手权重）</option>';
       $('weightMeta').textContent = '';
       return;
     }
-    const gMap = { imported: '☁️ 云端 / 上传权重', custom_dir: '📁 指定权重目录', runs: '🏃 训练产物 (runs/)', builtin: '📦 内置基线' };
-    sel.innerHTML = weights.map(w => `<option value="${esc(w.path)}">[${gMap[w.group] || w.group}] ${esc(w.label || w.name)} (${w.size_kb} KB)</option>`).join('');
+    const gMap = { imported: '☁️ 云端', custom_dir: '📁 目录', runs: '🏃 runs', builtin: '📦 内置' };
+    const optsHtml = weights.map(w => {
+      const tag = w.arch_tag ? `[${w.arch_tag}] ` : '';
+      return `<option value="${esc(w.path)}">[${gMap[w.group] || w.group}] ${esc(tag)}${esc(w.label || w.name)} (${w.size_kb} KB)</option>`;
+    }).join('');
+    sel.innerHTML = optsHtml;
     if (selectPath && weights.some(w => w.path === selectPath)) sel.value = selectPath;
+    if (oppSel) {
+      oppSel.innerHTML = optsHtml;
+      if (prevOpp && weights.some(w => w.path === prevOpp)) oppSel.value = prevOpp;
+      else if (weights.length > 1) oppSel.value = weights[1].path;
+    }
     const syncMeta = () => {
       const cur = weights.find(w => w.path === sel.value);
       if (!cur) { $('weightMeta').textContent = ''; return; }
-      const parts = [`格式：${cur.format}`];
-      if (cur.hidden_dim) parts.push(`hidden=${cur.hidden_dim}`);
+      const parts = [cur.arch_tag || cur.format];
+      if (cur.hidden_dim) parts.push(`h=${cur.hidden_dim}`);
+      if (cur.deck_dim) parts.push(`deck=${cur.deck_dim}`);
       if (cur.iteration !== null && cur.iteration !== undefined) parts.push(`Iter ${cur.iteration}`);
       if (cur.val_seat_win_acc !== null && cur.val_seat_win_acc !== undefined) parts.push(`val_acc ${(cur.val_seat_win_acc * 100).toFixed(1)}%`);
       parts.push(`${cur.size_kb} KB`);
       $('weightMeta').textContent = parts.join(' · ');
+      if (currentFormat === 'pioneer') {
+        const rec = cur.is_v9 ? '0.65' : '0.35';
+        $('nnwRange').value = rec; $('nnwVal').textContent = rec;
+      }
     };
     sel.onchange = syncMeta;
     syncMeta();
@@ -1625,18 +2619,29 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
 
   async function loadDecks() {
     if (IS_PREVIEW) {
-      decks = [
-        { id: 'ArmForBattle', split: 'dev', is_custom: false, commanders: ['Wyleth, Soul of Steel'], total_count: 100 },
-        { id: 'ElvenEmpire', split: 'dev', is_custom: false, commanders: ['Lathril, Blade of the Elves'], total_count: 100 },
-        { id: 'ReapTheTides', split: 'dev', is_custom: false, commanders: ['Aesi, Tyrant of Gyre Strait'], total_count: 100 },
-        { id: 'SneakAttack', split: 'dev', is_custom: false, commanders: ['Anowon, the Ruin Thief'], total_count: 100 },
-        { id: 'DraconicDomination', split: 'train', is_custom: false, commanders: ['The Ur-Dragon'], total_count: 100 },
-        { id: 'VampiricBloodlust', split: 'transfer', is_custom: false, commanders: ['Edgar Markov'], total_count: 100 },
-      ];
+      decks = currentFormat === 'pioneer'
+        ? [
+            { id: 'GruulVehicles', split: 'dev', tier: 'T2', is_custom: false, total_count: 60 },
+            { id: 'SelesnyaAngels', split: 'dev', tier: 'T2', is_custom: false, total_count: 60 },
+            { id: 'MonoBlackDemons', split: 'transfer', tier: 'T1', is_custom: false, total_count: 60 },
+            { id: 'AzoriusControl', split: 'transfer', tier: 'T2', is_custom: false, total_count: 60 },
+            { id: 'JundSacrifice', split: 'transfer', tier: 'T2', is_custom: false, total_count: 60 },
+            { id: 'SelesnyaAuras', split: 'transfer', tier: 'T3', is_custom: false, total_count: 60 },
+            { id: 'RakdosDemons', split: 'train', tier: 'T1', is_custom: false, total_count: 60 },
+            { id: 'IzzetPhoenix', split: 'train', tier: 'T1', is_custom: false, total_count: 60 },
+          ]
+        : [
+            { id: 'ArmForBattle', split: 'dev', is_custom: false, commanders: ['Wyleth, Soul of Steel'], total_count: 100 },
+            { id: 'ElvenEmpire', split: 'dev', is_custom: false, commanders: ['Lathril, Blade of the Elves'], total_count: 100 },
+            { id: 'ReapTheTides', split: 'dev', is_custom: false, commanders: ['Aesi, Tyrant of Gyre Strait'], total_count: 100 },
+            { id: 'SneakAttack', split: 'dev', is_custom: false, commanders: ['Anowon, the Ruin Thief'], total_count: 100 },
+            { id: 'DraconicDomination', split: 'train', is_custom: false, commanders: ['The Ur-Dragon'], total_count: 100 },
+            { id: 'VampiricBloodlust', split: 'transfer', is_custom: false, commanders: ['Edgar Markov'], total_count: 100 },
+          ];
       renderPodSelectors();
       return;
     }
-    const r = await fetch('/api/decks');
+    const r = await fetch('/api/decks?format=' + encodeURIComponent(currentFormat));
     const j = await r.json();
     decks = j.decks || [];
     renderPodSelectors();
@@ -1645,10 +2650,10 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   async function loadWeights(preferPath) {
     if (IS_PREVIEW) {
       weights = [
-        { path: 'github://champion_v0.3.0.json', name: 'champion_v0.3.0.json', label: 'champion_v0.3.0.json [Iter 5]', group: 'imported', format: 'alphazero_v5_onnx', hidden_dim: 192, iteration: 5, val_seat_win_acc: 0.5486, size_kb: 12503.4 },
-        { path: 'gdrive://pretrain_v4.json', name: 'pretrain_v4.json', label: 'pretrain_v4.json [Iter 0]', group: 'imported', format: 'alphazero_v4_entity', hidden_dim: 64, iteration: 0, val_seat_win_acc: 0.541, size_kb: 1418.2 },
+        { path: 'github://champion_pioneer-v9-latest.json', name: 'champion_pioneer-v9-latest.json', label: 'champion_pioneer-v9-latest.json [Iter 3]', group: 'imported', format: 'alphazero_v5_onnx', arch_tag: 'V9 Pioneer', is_v9: true, deck_dim: 64, hidden_dim: 192, iteration: 3, val_seat_win_acc: 0.8235, size_kb: 14120.5 },
+        { path: 'github://champion_pioneer-v8-baseline.json', name: 'champion_pioneer-v8-baseline.json', label: 'champion_pioneer-v8-baseline.json [Iter 0]', group: 'imported', format: 'alphazero_v5_onnx', arch_tag: 'V8/V5 ONNX', is_v9: false, hidden_dim: 192, iteration: 0, val_seat_win_acc: 0.742, size_kb: 12503.4 },
       ];
-      syncCfg = { source_type: 'github_release', github_repo: 'ice-world/mtg-alphazero', github_tag: 'v0.3.0', github_auth_ready: true, github_auth_source: 'git_credential', gdrive_url: '', auto_sync: true, last_synced_at: Math.floor(Date.now() / 1000), last_path: 'github://champion_v0.3.0.json', last_name: 'champion_v0.3.0.json', last_iteration: 5 };
+      syncCfg = { source_type: 'github_release', github_repo: 'ice-world/mtg-alphazero', github_tag: 'pioneer-v9-latest', github_auth_ready: true, github_auth_source: 'git_credential', gdrive_url: '', auto_sync: true, last_synced_at: Math.floor(Date.now() / 1000), last_path: 'github://champion_pioneer-v9-latest.json', last_name: 'champion_pioneer-v9-latest.json', last_iteration: 3 };
       renderSyncMeta();
       renderWeightsList(preferPath);
       return;
@@ -1674,11 +2679,11 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     } = opts || {};
     const effSrc = sourceType || $('syncSourceSelect').value || syncCfg.source_type || 'github_release';
     if (IS_PREVIEW) {
-      const w = { path: 'github://champion_v0.3.0.json', name: 'champion_v0.3.0.json', label: 'champion_v0.3.0.json [Iter 5]', group: 'imported', format: 'alphazero_v5_onnx', hidden_dim: 192, iteration: 5, val_seat_win_acc: 0.5486, size_kb: 12503.4 };
+      const w = { path: 'github://champion_v7-latest.json', name: 'champion_v7-latest.json', label: 'champion_v7-latest.json [Iter 5]', group: 'imported', format: 'alphazero_v5_onnx', hidden_dim: 192, iteration: 5, val_seat_win_acc: 0.5486, size_kb: 12503.4 };
       syncCfg.last_synced_at = Math.floor(Date.now() / 1000);
       renderSyncMeta();
       renderWeightsList(w.path);
-      showMsg('weightStatusMsg', '✅ （演示模式）已模拟自动同步 GitHub Release 最新权重 <strong>champion_v0.3.0.json [Iter 5]</strong>；本机运行 `mtg-alphazero studio` 会真实自动追踪最新轮次！', false);
+      showMsg('weightStatusMsg', '✅ （演示模式）已模拟自动同步 GitHub Release 最新权重 <strong>champion_v7-latest.json [Iter 5]</strong>；本机运行 `mtg-alphazero studio` 会真实自动追踪最新轮次！', false);
       return { ok: true, weight: w, updated: true };
     }
     let payload = {
@@ -1695,7 +2700,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
       payload.url = url || targetUrl;
     } else {
       const repoVal = (githubRepo || $('ghRepoInput').value.trim() || syncCfg.github_repo || 'ice-world/mtg-alphazero').trim();
-      const tagVal = (githubTag || $('ghTagInput').value.trim() || syncCfg.github_tag || 'v0.3.0').trim();
+      const tagVal = (githubTag || $('ghTagInput').value.trim() || syncCfg.github_tag || 'v7-latest').trim();
       const tokVal = (githubToken !== null ? githubToken : $('ghTokenInput').value.trim());
       payload.github_repo = repoVal;
       payload.github_tag = tagVal;
@@ -1760,6 +2765,24 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
 
   $('refreshWeightsBtn').onclick = () => loadWeights($('weightSelect').value);
   $('syncNowBtn').onclick = () => syncCloudWeights({ minIntervalSec: 0, quiet: false, selectSynced: true });
+  document.querySelectorAll('[data-gh-preset]').forEach(btn => {
+    btn.onclick = () => {
+      const tag = btn.dataset.ghPreset;
+      $('syncSourceSelect').value = 'github_release';
+      applySyncSourceVisibility('github_release');
+      if (!$('ghRepoInput').value.trim()) $('ghRepoInput').value = syncCfg.github_repo || 'ice-world/mtg-alphazero';
+      $('ghTagInput').value = tag;
+      syncCloudWeights({
+        sourceType: 'github_release',
+        githubRepo: $('ghRepoInput').value.trim(),
+        githubTag: tag,
+        githubToken: $('ghTokenInput').value.trim(),
+        minIntervalSec: 0,
+        quiet: false,
+        selectSynced: true,
+      });
+    };
+  });
   $('ghSyncBtn').onclick = () => syncCloudWeights({
     sourceType: 'github_release',
     githubRepo: $('ghRepoInput').value.trim(),
@@ -1790,9 +2813,11 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     });
   };
   $('randomPodBtn').onclick = () => {
-    if (decks.length < 4) return;
-    const pool = [...decks].sort(() => Math.random() - 0.5).slice(0, 4);
+    const nSeats = currentFormat === 'pioneer' ? 2 : 4;
+    if (decks.length < nSeats) return;
+    const pool = [...decks].sort(() => Math.random() - 0.5).slice(0, nSeats);
     selectedPod = pool.map(d => d.id);
+    selectedPodByFmt[currentFormat] = [...selectedPod];
     renderPodSelectors();
   };
 
@@ -1806,7 +2831,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     if (IS_PREVIEW) {
-      const w = { path: 'upload://' + file.name, name: file.name, label: file.name, group: 'imported', format: 'alphazero_v4', hidden_dim: 64, size_kb: (file.size / 1024).toFixed(1) };
+      const w = { path: 'upload://' + file.name, name: file.name, label: file.name, group: 'imported', format: 'alphazero_v5_onnx', arch_tag: 'V9 Pioneer', is_v9: true, hidden_dim: 192, size_kb: (file.size / 1024).toFixed(1) };
       weights.unshift(w); renderWeightsList(w.path);
       showMsg('weightStatusMsg', `✅ （演示模式）已选中本地文件 ${esc(file.name)}`, false);
       return;
@@ -1855,18 +2880,25 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   };
 
   $('loadSampleDeckBtn').onclick = () => {
-    $('deckNameInput').value = 'Moxfield_Wyleth_Voltron';
-    $('deckTextInput').value = `[Commander]\n1 Wyleth, Soul of Steel (CMR) 362 *F*\n\n[Main]\n1 Sol Ring (CMR) 337\n1 Swiftfoot Boots (CMR) 344\n1 Swords to Plowshares (CMR) 387\n1 Open the Armory (CMR) 34\n1 Blackblade Reforged (CMR) 300\n1 Sunforger (CMR) 473\n1 Boros Charm (CMR) 442\n1 Sram, Senior Edificer (CMR) 386\n46 Plains\n45 Mountain\n`;
+    if (currentFormat === 'pioneer') {
+      $('deckNameInput').value = 'Custom_Pioneer_Burn';
+      $('deckTextInput').value = `[Main]\n4 Monastery Swiftspear\n4 Soul-Scar Mage\n4 Ghitu Lavarunner\n4 Eidolon of the Great Revel\n4 Play with Fire\n4 Lightning Strike\n4 Skewer the Critics\n4 Wizard's Lightning\n4 Light Up the Stage\n4 Kumano Faces Kakkazan\n16 Mountain\n4 Ramunap Ruins\n`;
+    } else {
+      $('deckNameInput').value = 'Moxfield_Wyleth_Voltron';
+      $('deckTextInput').value = `[Commander]\n1 Wyleth, Soul of Steel (CMR) 362 *F*\n\n[Main]\n1 Sol Ring (CMR) 337\n1 Swiftfoot Boots (CMR) 344\n1 Swords to Plowshares (CMR) 387\n1 Open the Armory (CMR) 34\n1 Blackblade Reforged (CMR) 300\n1 Sunforger (CMR) 473\n1 Boros Charm (CMR) 442\n1 Sram, Senior Edificer (CMR) 386\n46 Plains\n45 Mountain\n`;
+    }
   };
 
   $('saveDeckBtn').onclick = async () => {
     const text = $('deckTextInput').value.trim();
     if (!text) { showMsg('deckImportMsg', '请先粘贴套牌列表文本。', true); return; }
+    const isP = currentFormat === 'pioneer';
     if (IS_PREVIEW) {
-      const nm = ($('deckNameInput').value.trim() || 'Moxfield_Custom').replace(/[^A-Za-z0-9_-]+/g, '_');
+      const nm = ($('deckNameInput').value.trim() || (isP ? 'Custom_Pioneer' : 'Moxfield_Custom')).replace(/[^A-Za-z0-9_-]+/g, '_');
       const cmd = $('deckCmdInput').value.trim() || 'Wyleth, Soul of Steel';
-      decks = [{ id: nm, split: 'custom', is_custom: true, commanders: [cmd], total_count: 100 }, ...decks.filter(d => d.id !== nm)];
+      decks = [{ id: nm, split: 'custom', is_custom: true, commanders: isP ? [] : [cmd], total_count: isP ? 60 : 100 }, ...decks.filter(d => d.id !== nm)];
       selectedPod[selectedAiSeat] = nm;
+      selectedPodByFmt[currentFormat] = [...selectedPod];
       renderPodSelectors();
       showMsg('deckImportMsg', `✅ （演示模式）已导入自定义套牌 <strong>${esc(nm)}</strong> 并自动设为 AI 席位！`, false);
       return;
@@ -1874,15 +2906,24 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     try {
       const r = await fetch('/api/decks/import-text', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, name: $('deckNameInput').value.trim() || null, commanders: $('deckCmdInput').value.trim() || null }),
+        body: JSON.stringify({
+          text,
+          name: $('deckNameInput').value.trim() || null,
+          commanders: isP ? null : ($('deckCmdInput').value.trim() || null),
+          format: currentFormat,
+        }),
       });
       const j = await r.json();
       if (!r.ok || !j.ok) throw new Error(j.error || '导入失败');
       await loadDecks();
       selectedPod[selectedAiSeat] = j.deck.id;
+      selectedPodByFmt[currentFormat] = [...selectedPod];
       renderPodSelectors();
       const warn = (j.deck.warnings || []).length ? `<br/>⚠️ ${esc(j.deck.warnings.join(' '))}` : '';
-      showMsg('deckImportMsg', `✅ 已导入 <strong>${esc(j.deck.id)}</strong>（👑 ${esc((j.deck.commanders||[]).join(' + '))} · 共 ${j.deck.total_count} 张）并设为当前 AI 套牌！${warn}`, false);
+      const detail = isP
+        ? `先驱 1v1 · 主牌 ${j.deck.total_count} 张`
+        : `👑 ${esc((j.deck.commanders||[]).join(' + '))} · 共 ${j.deck.total_count} 张`;
+      showMsg('deckImportMsg', `✅ 已导入 <strong>${esc(j.deck.id)}</strong>（${detail}）并设为当前 AI 套牌！${warn}`, false);
     } catch (err) {
       showMsg('deckImportMsg', '❌ ' + esc(err.message), true);
     }
@@ -1914,14 +2955,14 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
       if (ev.status === 'running') {
         setLiveUi(true, `实时计算中 · Turn ${game.turns} · ${game.steps.length} 步`, '#dc2626');
         if (!game.steps.length) {
-          $('commentaryBox').innerHTML = '⏳ <strong>正在启动本地 Forge 引擎并加载 28,000+ 张万智牌数据库</strong>（冷启动约需 10–25 秒，可在右侧「🖥️ 实时日志」查看实时进度）...';
+          $('commentaryBox').innerHTML = '⏳ <strong>正在启动本地 Forge 引擎并加载万智牌数据库</strong>（冷启动约需 10–25 秒，可在右侧「🖥️ 实时日志」查看实时进度）...';
         }
       } else if (ev.status === 'finished') {
         game.winner_seat = ev.winner_seat ?? game.winner_seat;
         game.ai_won = ev.ai_won ?? game.ai_won;
         game.turns = ev.turns ?? game.turns;
         setLiveUi(false, ev.ai_won ? `🏆 推演结束 · AI 获胜 (T${game.turns})` : `推演结束 · Turn ${game.turns}`, ev.ai_won ? '#15803d' : '#475569');
-        if (currentSessionId) $('exportHtmlBtn').disabled = false;
+        if (currentExportUrl) $('exportHtmlBtn').disabled = false;
       } else if (ev.status === 'stopped') {
         setLiveUi(false, '已停止', '#475569');
       } else if (ev.status === 'error') {
@@ -1950,6 +2991,34 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     }
   }
 
+  function buildLaunchPayload() {
+    const modeVal = $('mctsModeSelect').value;
+    const isDeep = modeVal === 'deep';
+    const useMcts = modeVal !== 'policy';
+    const isP = currentFormat === 'pioneer';
+    const payload = {
+      format: isP ? 'Constructed' : 'Commander',
+      pod: selectedPod.slice(0, isP ? 2 : 4),
+      ai_seat: selectedAiSeat,
+      weight_path: $('weightSelect').value,
+      use_mcts: useMcts,
+      deep_think: isDeep,
+      sims: Number($('simsRange').value),
+      nn_value_weight: Number($('nnwRange').value),
+      seed: Number($('seedInput').value) || 20261211,
+    };
+    if (isP) {
+      payload.opponent_mode = $('oppModeSelect').value;
+      payload.metagame_mode = $('metaModeSelect').value;
+      payload.combat_lookahead_1cycle = $('combatLookaheadChk').checked;
+      if (payload.opponent_mode === 'ai') {
+        payload.opponent_weight_path = $('oppWeightSelect').value;
+        payload.opponent_use_mcts = $('oppMctsSelect').value !== 'policy';
+      }
+    }
+    return payload;
+  }
+
   $('startLiveBtn').onclick = async () => {
     if (evtSource) { evtSource.close(); evtSource = null; }
     if (previewStreamTimer) { clearInterval(previewStreamTimer); previewStreamTimer = null; }
@@ -1957,7 +3026,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
 
     if (IS_PREVIEW && DEMO_BUNDLE && DEMO_BUNDLE.games && DEMO_BUNDLE.games[0]) {
       const dg = DEMO_BUNDLE.games[0];
-      game = { game_id: 'live_demo', seed: Number($('seedInput').value) || 20261205, subject_seat: dg.subject_seat ?? 0, model: $('weightSelect').value, pod: [...selectedPod], card_db: dg.card_db || {}, steps: [], turns: 0, winner_seat: null, ai_won: null };
+      game = { game_id: 'live_demo', seed: Number($('seedInput').value) || 20261211, subject_seat: dg.subject_seat ?? 0, model: $('weightSelect').value, pod: [...selectedPod], card_db: dg.card_db || {}, steps: [], turns: 0, winner_seat: null, ai_won: null };
       cursor = 0; openGySeat = null; autoFollow = true;
       $('followBtn').classList.add('tb-btn-on');
       $('followBtn').textContent = '🔴 自动跟随最新步';
@@ -1981,7 +3050,6 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     }
 
     try {
-      // Auto-sync latest cloud (GitHub Release / Google Drive) weight before launching Forge
       if ($('autoSyncChk').checked) {
         const curSel = $('weightSelect').value;
         const shouldSyncCloud = hasCloudSource() && (!curSel || !syncCfg.last_path || curSel === syncCfg.last_path);
@@ -1993,24 +3061,13 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
         }
       }
 
-      const modeVal = $('mctsModeSelect').value;
-      const isDeep = modeVal === 'deep';
-      const useMcts = modeVal !== 'policy';
-      const payload = {
-        pod: selectedPod,
-        ai_seat: selectedAiSeat,
-        weight_path: $('weightSelect').value,
-        use_mcts: useMcts,
-        deep_think: isDeep,
-        sims: Number($('simsRange').value),
-        nn_value_weight: Number($('nnwRange').value),
-        seed: Number($('seedInput').value) || 20261205,
-      };
+      const payload = buildLaunchPayload();
       setLiveUi(true, '正在启动 Forge JVM...', '#d97706');
       const r = await fetch('/api/sessions/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       const j = await r.json();
       if (!r.ok || !j.ok) throw new Error(j.error || '启动失败');
       currentSessionId = j.session.session_id;
+      currentExportUrl = `/api/sessions/${encodeURIComponent(currentSessionId)}/export-html`;
       game = { game_id: currentSessionId, seed: payload.seed, subject_seat: payload.ai_seat, model: j.session.weight_label, pod: j.session.pod, card_db: {}, steps: [], turns: 0, winner_seat: null, ai_won: null };
       cursor = 0; openGySeat = null;
       $('forgeLogBox').textContent = '';
@@ -2041,9 +3098,149 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   };
 
   $('exportHtmlBtn').onclick = () => {
-    if (!currentSessionId || IS_PREVIEW) return;
-    window.open(`/api/sessions/${encodeURIComponent(currentSessionId)}/export-html`, '_blank');
+    if (!currentExportUrl || IS_PREVIEW) return;
+    window.open(currentExportUrl, '_blank');
   };
+
+  /* ---- 1v1 Swap-Sides Batch Benchmark Runner ---- */
+  function renderBenchPanel(b) {
+    $('benchPanel').style.display = 'flex';
+    const pct = b.total_games > 0 ? Math.round((b.finished_games / b.total_games) * 100) : 0;
+    $('benchProgressBar').style.width = `${pct}%`;
+    const sb = $('benchStatusBadge');
+    const isRun = b.status === 'running';
+    sb.textContent = isRun
+      ? `运行中 ${b.finished_games}/${b.total_games} 局 (${b.elapsed_sec}s)`
+      : (b.status === 'finished' ? `✅ 已完成 (${b.elapsed_sec}s)` : (b.status === 'stopped' ? '已停止' : '出错'));
+    sb.style.background = isRun ? '#7c3aed' : (b.status === 'finished' ? '#15803d' : (b.status === 'error' ? '#dc2626' : '#475569'));
+    $('stopBenchBtn').style.display = isRun ? 'inline-flex' : 'none';
+    $('startBenchBtn').disabled = isRun;
+    $('benchMatchupMeta').textContent = `${b.weight_label} vs ${b.opponent_weight_label} · ${(b.pod || []).join(' vs ')} · nn_w=${b.nn_value_weight}`;
+
+    const wrPct = (b.h2h_win_rate * 100).toFixed(1);
+    const ciLo = ((b.h2h_wilson_95 || [0, 0])[0] * 100).toFixed(1);
+    const ciHi = ((b.h2h_wilson_95 || [0, 0])[1] * 100).toFixed(1);
+    $('benchStatsGrid').innerHTML = `
+      <div class="stat-card"><span style="font-size:12px;color:var(--muted-foreground);">🏆 H2H 换边胜率 (Wilson 95%)</span><strong style="font-size:15px;color:${b.h2h_win_rate >= 0.5 ? 'var(--success)' : 'var(--warning)'};">${b.h2h_cand_wins}/${b.h2h_total_games} (${wrPct}%)</strong><span style="font-size:12px;color:var(--muted-foreground);">CI [${ciLo}%, ${ciHi}%]</span></div>
+      <div class="stat-card"><span style="font-size:12px;color:var(--muted-foreground);">📊 配对横扫 (2-0 / 1-1 / 0-2)</span><strong style="font-size:15px;">${b.sweeps_2_0} / ${b.splits_1_1} / ${b.sweeps_0_2}</strong><span style="font-size:12px;color:var(--muted-foreground);">已完成 ${b.completed_pairs}/${b.planned_pairs} 对</span></div>
+      <div class="stat-card"><span style="font-size:12px;color:var(--muted-foreground);">📐 Exact McNemar p</span><strong style="font-size:15px;">${Number(b.mcnemar_p).toFixed(4)}</strong><span style="font-size:12px;color:var(--muted-foreground);">净胜对 ${b.sweeps_2_0 - b.sweeps_0_2 >= 0 ? '+' : ''}${b.sweeps_2_0 - b.sweeps_0_2}</span></div>
+      <div class="stat-card"><span style="font-size:12px;color:var(--muted-foreground);">✅ 自然完局 / 匹配校验</span><strong style="font-size:15px;">${b.natural_games}/${b.finished_games} 自然</strong><span style="font-size:12px;color:var(--muted-foreground);">同起手 ${b.matched_opening_hands}/${b.completed_pairs} · 同保留 ${b.matched_kept_hands}/${b.completed_pairs}</span></div>
+      <div class="stat-card"><span style="font-size:12px;color:var(--muted-foreground);">⏱️ 平均对局回合数</span><strong style="font-size:15px;">T${b.avg_turns}</strong><span style="font-size:12px;color:var(--muted-foreground);">${b.use_mcts ? ('MCTS ' + b.sims + ' sims') : '纯策略'}</span></div>
+    `;
+
+    const fmtGameCell = (g) => {
+      if (!g || g.status === 'pending') return '<span style="color:var(--muted-foreground);">⏳ 排队中</span>';
+      if (g.status === 'running') return '<span style="color:var(--warning);font-weight:700;">⚡ 对局中...</span>';
+      const badge = g.cand_won === true
+        ? `<strong style="color:var(--success);">✓ 胜 (T${g.turns})</strong>`
+        : (g.cand_won === false ? `<strong style="color:var(--error);">✕ 负 (T${g.turns})</strong>` : `<span>${esc(g.ending)}</span>`);
+      const btn = g.has_replay
+        ? ` <button class="tb-btn" data-replay-gid="${esc(g.id)}" style="padding:1px 7px;">👁️ 复盘</button>`
+        : '';
+      return badge + btn;
+    };
+
+    $('benchPairsBody').innerHTML = (b.pairs || []).map(pr => {
+      const ga = pr.game_a || {}, gb = pr.game_b || {};
+      let pairLbl = '<span style="color:var(--muted-foreground);">进行中</span>';
+      if (ga.status === 'finished' && gb.status === 'finished') {
+        if (ga.cand_won && gb.cand_won) pairLbl = '<span style="color:var(--success);font-weight:700;">🏆 2-0 横扫</span>';
+        else if (ga.cand_won === false && gb.cand_won === false) pairLbl = '<span style="color:var(--error);font-weight:700;">❌ 0-2 告负</span>';
+        else pairLbl = '<span style="color:var(--warning);font-weight:700;">⚖️ 1-1 平分</span>';
+      }
+      const matchStr = (ga.status === 'finished' && gb.status === 'finished')
+        ? `${pr.matched_opening_hands ? '✅' : '⚠️'} / ${pr.matched_kept_hands ? '✅' : '·'}`
+        : '—';
+      return `<tr>
+        <td>#${pr.pair_idx + 1}</td>
+        <td style="font-family:monospace;">${pr.seed}</td>
+        <td>${esc((pr.pod || []).join(' vs '))}</td>
+        <td>${fmtGameCell(ga)}</td>
+        <td>${fmtGameCell(gb)}</td>
+        <td>${pairLbl}</td>
+        <td>${matchStr}</td>
+      </tr>`;
+    }).join('');
+
+    $('benchPairsBody').querySelectorAll('button[data-replay-gid]').forEach(btn => {
+      btn.onclick = () => openBenchGameReplay(b.bench_id, btn.dataset.replayGid);
+    });
+  }
+
+  async function openBenchGameReplay(benchId, gid) {
+    try {
+      showMsg('launchMsg', `⏳ 正在加载批量测试对局 ${esc(gid)} 的完整复盘...`, false);
+      const r = await fetch(`/api/bench/${encodeURIComponent(benchId)}/game/${encodeURIComponent(gid)}/bundle`);
+      const bundle = await r.json();
+      if (!r.ok || !bundle.games || !bundle.games.length) throw new Error(bundle.error || '复盘加载失败');
+      const g = bundle.games[0];
+      if (evtSource) { evtSource.close(); evtSource = null; }
+      currentSessionId = null;
+      currentExportUrl = `/api/bench/${encodeURIComponent(benchId)}/game/${encodeURIComponent(gid)}/export-html`;
+      game = {
+        game_id: g.game_id || gid,
+        seed: g.seed || 0,
+        subject_seat: g.subject_seat ?? 0,
+        model: g.model || '',
+        pod: g.pod || [],
+        card_db: g.card_db || {},
+        steps: g.steps || [],
+        turns: g.turns || 0,
+        winner_seat: g.winner_seat ?? null,
+        ai_won: g.ai_won ?? null,
+      };
+      cursor = 0; openGySeat = null; autoFollow = false;
+      $('followBtn').classList.remove('tb-btn-on');
+      $('followBtn').textContent = '⏸ 手动翻阅模式';
+      $('exportHtmlBtn').disabled = false;
+      setLiveUi(false, `复盘 ${gid} · ${game.ai_won ? '🏆 AI 胜' : '对手胜'} (T${game.turns})`, game.ai_won ? '#15803d' : '#475569');
+      showMsg('launchMsg', `✅ 已加载 <strong>${esc(gid)}</strong>（共 ${game.steps.length} 步决策），可使用上方进度条或 ←/→ 方向键逐步排查 AI 决策！`, false);
+      renderAll();
+      $('playmat').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      showMsg('launchMsg', '❌ ' + esc(err.message), true);
+    }
+  }
+
+  async function pollBenchOnce() {
+    if (!currentBenchId) return;
+    try {
+      const r = await fetch(`/api/bench/${encodeURIComponent(currentBenchId)}`);
+      const j = await r.json();
+      if (!r.ok || !j.ok) return;
+      renderBenchPanel(j.bench);
+      if (j.bench.status !== 'running' && benchPollTimer) {
+        clearInterval(benchPollTimer); benchPollTimer = null;
+      }
+    } catch (_) {}
+  }
+
+  $('startBenchBtn').onclick = async () => {
+    if (IS_PREVIEW) {
+      showMsg('launchMsg', '💡 1v1 批量换边测试会在本机运行 `mtg-alphazero studio` 时驱动真实 Forge 引擎执行多组镜像对局，并支持点开任意一局复盘！', false);
+      return;
+    }
+    showMsg('launchMsg', '', false);
+    try {
+      const payload = buildLaunchPayload();
+      payload.pairs = Number($('benchPairsSelect').value) || 4;
+      const r = await fetch('/api/bench/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const j = await r.json();
+      if (!r.ok || !j.ok) throw new Error(j.error || '批量测试启动失败');
+      currentBenchId = j.bench.bench_id;
+      renderBenchPanel(j.bench);
+      if (benchPollTimer) clearInterval(benchPollTimer);
+      benchPollTimer = setInterval(pollBenchOnce, 2000);
+    } catch (err) {
+      showMsg('launchMsg', '❌ ' + esc(err.message), true);
+    }
+  };
+  $('stopBenchBtn').onclick = async () => {
+    if (!currentBenchId) return;
+    await fetch(`/api/bench/${encodeURIComponent(currentBenchId)}/stop`, { method: 'POST' });
+    await pollBenchOnce();
+  };
+  $('closeBenchBtn').onclick = () => { $('benchPanel').style.display = 'none'; requestAnimationFrame(drawArrows); };
 
   /* ---- Tabletop & Decision Rendering (V2 Arena Engine) ---- */
   function cardInfo(name) { return (game.card_db && game.card_db[name]) || {}; }
@@ -2131,8 +3328,11 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   }
 
   function renderSeatCard(seat, st, activeOpt, playableNames, diff) {
-    const s = seat.seat, isAi = !!seat.is_ai, isTurn = s === st.active_seat, alive = seat.alive !== false;
-    const wp = (((st.nn_seat_win_probs || [0.25,0.25,0.25,0.25])[s] ?? 0) * 100).toFixed(1);
+    const seats = st.seats || [];
+    const isDuel = seats.length === 2;
+    const s = seat.seat, isAi = !!seat.is_ai, isActor = s === st.actor_seat, isTurn = s === st.active_seat, alive = seat.alive !== false;
+    const baseP = isDuel ? 0.5 : 0.25;
+    const wp = (((st.nn_seat_win_probs || [])[s] ?? baseP) * 100).toFixed(1);
     const arrows = (activeOpt && activeOpt.arrows) || [];
     const targetedSeatDirect = arrows.some(a => a.to_seat === s && !a.to_card);
     const targetCards = new Set(arrows.filter(a => a.to_seat === s && a.to_card).map(a => a.to_card));
@@ -2141,12 +3341,19 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     const chosenSrc = (activeOpt && activeOpt.source_card) || null;
     const newSet = (diff && diff.newCards[s]) || new Set(), buffSet = (diff && diff.buffedPts[s]) || new Set(), lDelta = diff ? diff.lifeDelta[s] : 0;
 
-    const cls = ['seat-zone']; if (isAi) cls.push('is-ai'); if (isTurn) cls.push('is-turn'); if (targetedSeatDirect) cls.push('is-target'); if (!alive) cls.push('is-dead');
+    const cls = ['seat-zone']; if (isActor) cls.push('is-ai'); if (isTurn) cls.push('is-turn'); if (targetedSeatDirect) cls.push('is-target'); if (!alive) cls.push('is-dead');
     const creaturesHtml = (seat.creatures || []).map(c => renderBattlefieldTile({ name: c.name, colors: c.colors, kind: 'Creature', seat: s, power: c.power, toughness: c.toughness, tapped: c.tapped, commander: c.commander, keywords: c.keywords, isNew: newSet.has(c.name), ptBuffed: buffSet.has(c.name), targeted: targetCards.has(c.name), attacking: atkCards.has(c.name), blocking: blkCards.has(c.name), topBadge: targetCards.has(c.name) ? '🎯 目标' : atkCards.has(c.name) ? '⚔️ 进攻' : blkCards.has(c.name) ? '🛡️ 阻挡' : '', topBadgeBg: targetCards.has(c.name) || atkCards.has(c.name) ? '#dc2626' : '#2563eb' })).join('');
-    const othersHtml = (seat.others || []).map(o => renderBattlefieldTile({ name: o.name, colors: o.colors, kind: o.kind, seat: s, tapped: o.tapped, loyalty: o.loyalty, isNew: newSet.has(o.name), targeted: targetCards.has(o.name), chosen: isAi && chosenSrc === o.name && st.surface === 'priority', topBadge: isAi && chosenSrc === o.name && st.surface === 'priority' ? '✓ 激活' : '' })).join('');
-    const handHtml = isAi ? `<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted-foreground);"><span>🃏 <strong>AI 手牌</strong>（蓝光=可施放 · 绿抬=本步执行）</span><span>可用地 <strong>${seat.lands_untapped}/${seat.lands_total}</strong></span></div><div class="hand-tray">${(seat.hand || []).map(hc => { const isCh = chosenSrc === hc.name && st.surface === 'priority', isPl = playableNames.has(hc.name); return renderHandCard({ name: hc.name, colors: hc.colors, mana: hc.mana, kind: hc.kind, seat: s, zone: 'hand', playable: isPl && !isCh, chosen: isCh, topBadge: isCh ? '✓ AI 打出' : (isPl ? '可施放' : ''), topBadgeBg: isCh ? '#15803d' : '#2563eb' }); }).join('') || '<span style="font-size:12px;color:var(--muted-foreground);">手牌为空</span>'}</div>` : '';
+    const othersHtml = (seat.others || []).map(o => renderBattlefieldTile({ name: o.name, colors: o.colors, kind: o.kind, seat: s, tapped: o.tapped, loyalty: o.loyalty, isNew: newSet.has(o.name), targeted: targetCards.has(o.name), chosen: isActor && chosenSrc === o.name && st.surface === 'priority', topBadge: isActor && chosenSrc === o.name && st.surface === 'priority' ? '✓ 激活' : '' })).join('');
+    const hasOwnHand = Array.isArray(seat.hand);
+    const handHtml = hasOwnHand ? `<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted-foreground);"><span>🃏 <strong>${isActor ? '当前行动方' : 'AI'}手牌</strong>（蓝光=可施放 · 绿抬=本步执行）</span><span>可用地 <strong>${seat.lands_untapped}/${seat.lands_total}</strong></span></div><div class="hand-tray">${(seat.hand || []).map(hc => { const isCh = isActor && chosenSrc === hc.name && st.surface === 'priority', isPl = isActor && playableNames.has(hc.name); return renderHandCard({ name: hc.name, colors: hc.colors, mana: hc.mana, kind: hc.kind, seat: s, zone: 'hand', playable: isPl && !isCh, chosen: isCh, topBadge: isCh ? '✓ AI 打出' : (isPl ? '可施放' : ''), topBadgeBg: isCh ? '#15803d' : '#2563eb' }); }).join('') || '<span style="font-size:12px;color:var(--muted-foreground);">手牌为空</span>'}</div>` : '';
+    const duelSeatTag = isDuel ? `<span style="font-size:12px;padding:1px 6px;border-radius:999px;border:1px solid var(--border);color:var(--muted-foreground);">${s === 0 ? '先手' : '后手'}</span>` : '';
+    const maxHp = isDuel ? 20 : 40;
+    const hpPct = Math.max(0, Math.min(100, Math.round((Math.max(0, seat.life) / maxHp) * 100)));
+    const hpCol = seat.life <= (isDuel ? 6 : 12) ? '#dc2626' : (seat.life <= (isDuel ? 11 : 22) ? '#d97706' : '#15803d');
+    const hpBarHtml = isDuel ? `<div class="hp-track" title="生命值 ${seat.life}/${maxHp}"><div class="hp-fill" style="width:${hpPct}%;background:${hpCol};"></div></div>` : '';
+    const cmdHtml = (seat.commanders || []).length ? `<span>${seat.commanders.map(c => `<span data-cardname="${esc(c.name)}" style="cursor:pointer;">👑 ${esc(c.name)}</span>`).join(' ')}</span>` : '';
 
-    return `<div class="${cls.join(' ')}" data-seat-box="${s}"><div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;"><div style="display:flex;align-items:center;gap:6px;"><span style="width:10px;height:10px;border-radius:999px;background:${SEAT_COLORS[s]};"></span><strong style="font-size:13px;">S${s} · ${esc(seat.deck)}</strong>${isAi ? '<span style="font-size:12px;padding:1px 7px;border-radius:999px;background:var(--primary);color:var(--primary-foreground);font-weight:700;">AI</span>' : ''}${isTurn ? '<span style="font-size:12px;padding:1px 7px;border-radius:999px;background:#d97706;color:#ffffff;font-weight:700;">回合</span>' : ''}</div><div style="display:flex;align-items:center;gap:6px;"><span style="font-size:12px;padding:1px 7px;border-radius:999px;border:1px solid var(--border);font-family:monospace;font-weight:700;">${wp}%</span><strong style="font-size:15px;">❤️ ${seat.life}</strong>${lDelta ? `<span style="font-size:12px;padding:0 5px;border-radius:999px;font-weight:800;background:${lDelta < 0 ? '#dc2626' : '#15803d'};color:#ffffff;">${lDelta > 0 ? '+' + lDelta : lDelta}</span>` : ''}</div></div><div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:5px;font-size:12px;color:var(--muted-foreground);"><span>🏔️ ${seat.lands_untapped}/${seat.lands_total} · 🃏${seat.hand_count} · 📚${seat.library_count} · <button class="tb-btn" data-gy-seat="${s}" style="padding:1px 6px;">🪦 ${seat.graveyard_count}</button></span><span>${(seat.commanders || []).map(c => `<span data-cardname="${esc(c.name)}" style="cursor:pointer;">👑 ${esc(c.name)}</span>`).join(' ')}</span></div><div class="bf-tray" style="min-height:${creaturesHtml || othersHtml ? '128px' : '28px'};">${creaturesHtml}${othersHtml}${!creaturesHtml && !othersHtml ? '<span style="font-size:12px;color:var(--muted-foreground);">（战场暂无非地永久物）</span>' : ''}</div>${handHtml}</div>`;
+    return `<div class="${cls.join(' ')}" data-seat-box="${s}"><div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;"><div style="display:flex;align-items:center;gap:6px;"><span style="width:10px;height:10px;border-radius:999px;background:${SEAT_COLORS[s]};"></span><strong style="font-size:13px;">S${s} · ${esc(seat.deck)}</strong>${duelSeatTag}${isAi ? `<span style="font-size:12px;padding:1px 7px;border-radius:999px;background:${isActor ? 'var(--primary)' : '#475569'};color:${isActor ? 'var(--primary-foreground)' : '#ffffff'};font-weight:700;">${isActor ? 'AI 思考' : 'AI'}</span>` : ''}${isTurn ? '<span style="font-size:12px;padding:1px 7px;border-radius:999px;background:#d97706;color:#ffffff;font-weight:700;">回合</span>' : ''}</div><div style="display:flex;align-items:center;gap:6px;"><span style="font-size:12px;padding:1px 7px;border-radius:999px;border:1px solid var(--border);font-family:monospace;font-weight:700;">${wp}%</span>${hpBarHtml}<strong style="font-size:15px;">❤️ ${seat.life}</strong>${lDelta ? `<span style="font-size:12px;padding:0 5px;border-radius:999px;font-weight:800;background:${lDelta < 0 ? '#dc2626' : '#15803d'};color:#ffffff;">${lDelta > 0 ? '+' + lDelta : lDelta}</span>` : ''}</div></div><div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:5px;font-size:12px;color:var(--muted-foreground);"><span>🏔️ ${seat.lands_untapped}/${seat.lands_total} · 🃏${seat.hand_count} · 📚${seat.library_count} · <button class="tb-btn" data-gy-seat="${s}" style="padding:1px 6px;">🪦 ${seat.graveyard_count}</button></span>${cmdHtml}</div><div class="bf-tray" style="min-height:${creaturesHtml || othersHtml ? '128px' : '28px'};">${creaturesHtml}${othersHtml}${!creaturesHtml && !othersHtml ? '<span style="font-size:12px;color:var(--muted-foreground);">（战场暂无非地永久物）</span>' : ''}</div>${handHtml}</div>`;
   }
 
   function drawArrows() {
@@ -2197,7 +3404,10 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   function renderTimelineAndAudit() {
     const steps = game.steps || [], svg = $('timelineSvg');
     const W = 600, H = 120, PL = 34, PR = 10, PT = 12, PB = 20, plotW = W - PL - PR, plotH = H - PT - PB;
-    $('chartLegend').innerHTML = (game.pod || ['S0','S1','S2','S3']).map((d, s) => `<span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:9px;height:3px;background:${SEAT_COLORS[s]};display:inline-block;"></span>S${s}${s === game.subject_seat ? '(AI)' : ''}</span>`).join('');
+    const seatCount = Math.max(2, Math.min(4, ((steps[0] && steps[0].seats) ? steps[0].seats.length : (game.pod || []).length) || 2));
+    const baseP = 1 / seatCount;
+    const podLbls = (game.pod && game.pod.length >= seatCount) ? game.pod.slice(0, seatCount) : Array.from({ length: seatCount }, (_, i) => 'S' + i);
+    $('chartLegend').innerHTML = podLbls.map((d, s) => `<span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:9px;height:3px;background:${SEAT_COLORS[s]};display:inline-block;"></span>S${s} ${esc(d)}${s === game.subject_seat ? '(AI)' : ''}</span>`).join('');
     let cg = 0, co = 0, cb = 0;
     for (const s of steps) { const r = reviews[revKey(s)]; if (!r) continue; if (r.verdict === 'good') cg++; else if (r.verdict === 'ok') co++; else if (r.verdict === 'blunder') cb++; }
     $('reviewTally').innerHTML = `<span style="color:var(--success);font-weight:700;">👍${cg}</span><span style="color:var(--warning);font-weight:700;">🤔${co}</span><span style="color:var(--error);font-weight:700;">❌${cb}</span>`;
@@ -2211,8 +3421,15 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     const xAt = (i) => steps.length === 1 ? PL + plotW / 2 : PL + (i / (steps.length - 1)) * plotW;
     const yAt = (p) => PT + (1 - Math.max(0, Math.min(1, p))) * plotH;
     let out = '';
-    for (const lv of [0.25, 0.5, 0.75]) { const y = yAt(lv); out += `<line x1="${PL}" y1="${y}" x2="${W - PR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" /><text x="${PL - 4}" y="${y + 4}" text-anchor="end" fill="var(--muted-foreground)" font-size="12">${Math.round(lv * 100)}%</text>`; }
-    for (let s = 0; s < 4; s++) { const pts = steps.map((st, i) => `${xAt(i).toFixed(1)},${yAt((st.nn_seat_win_probs || [])[s] ?? 0.25).toFixed(1)}`).join(' '); out += `<polyline fill="none" stroke="${SEAT_COLORS[s]}" stroke-width="${s === game.subject_seat ? 2.6 : 1.4}" stroke-opacity="${s === game.subject_seat ? 1 : 0.6}" points="${pts}" />`; }
+    for (const lv of [0.25, 0.5, 0.75]) {
+      const y = yAt(lv);
+      const isMid = seatCount === 2 && lv === 0.5;
+      out += `<line x1="${PL}" y1="${y}" x2="${W - PR}" y2="${y}" stroke="${isMid ? 'var(--muted-foreground)' : 'var(--border)'}" stroke-dasharray="${isMid ? '5 3' : '3 3'}" /><text x="${PL - 4}" y="${y + 4}" text-anchor="end" fill="var(--muted-foreground)" font-size="12">${Math.round(lv * 100)}%</text>`;
+    }
+    for (let s = 0; s < seatCount; s++) {
+      const pts = steps.map((st, i) => `${xAt(i).toFixed(1)},${yAt((st.nn_seat_win_probs || [])[s] ?? baseP).toFixed(1)}`).join(' ');
+      out += `<polyline fill="none" stroke="${SEAT_COLORS[s]}" stroke-width="${s === game.subject_seat ? 2.8 : 1.6}" stroke-opacity="${s === game.subject_seat ? 1 : 0.7}" points="${pts}" />`;
+    }
     const cx = xAt(cursor);
     out += `<line x1="${cx}" y1="${PT - 3}" x2="${cx}" y2="${H - PB + 3}" stroke="var(--foreground)" stroke-width="1.5" stroke-dasharray="3 2" />`;
     svg.innerHTML = out;
@@ -2233,8 +3450,9 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     const playableNames = new Set(opts.filter(o => o.idx >= 2 && o.source_card).map(o => o.source_card));
 
     const chosenOpt = opts.find(o => o.idx === st.chosen) || { label: '?' };
-    const wp = (((st.nn_seat_win_probs || [0.25,0.25,0.25,0.25])[st.actor_seat] ?? 0.25) * 100).toFixed(1);
-    $('commentaryBox').innerHTML = st.narrative || `<strong>Turn ${st.turn} · ${esc(st.prompt)}</strong>：AI 执行 <strong style="color:var(--success);">${esc(formatActionZh(chosenOpt.label))}</strong>（当前预测胜率 <strong>${wp}%</strong>）。`;
+    const baseP = (st.seats && st.seats.length === 2) ? 0.5 : 0.25;
+    const wp = (((st.nn_seat_win_probs || [])[st.actor_seat] ?? baseP) * 100).toFixed(1);
+    $('commentaryBox').innerHTML = st.narrative || `<strong>Turn ${st.turn} · S${st.actor_seat} · ${esc(st.prompt)}</strong>：AI 执行 <strong style="color:var(--success);">${esc(formatActionZh(chosenOpt.label))}</strong>（当前预测胜率 <strong>${wp}%</strong>）。`;
     const ds = $('deltaStrip');
     if (diff.events.length) { ds.style.display = 'flex'; ds.innerHTML = `<span style="font-size:12px;color:var(--muted-foreground);font-weight:700;">Δ 局面变化：</span>` + diff.events.slice(0, 6).map(e => `<span class="delta-pill" style="border-color:${e.col};">${esc(e.text)}</span>`).join(''); }
     else ds.style.display = 'none';
@@ -2350,7 +3568,8 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   });
 
   $('exportMdBtn').onclick = () => {
-    const lines = [`# MTG Commander AI 实时实验人工评估报告`, `- **对局**: \`${game.game_id}\` | **权重**: \`${game.model}\` | **Seed**: \`${game.seed}\``, `- **阵容**: ${(game.pod || []).map((d, i) => `S${i} ${d}${i === game.subject_seat ? '(AI)' : ''}`).join(' / ')}`, ''];
+    const title = (game.pod || []).length === 2 ? 'MTG Pioneer 1v1 AI' : 'MTG Commander AI';
+    const lines = [`# ${title} 实时实验人工评估报告`, `- **对局**: \`${game.game_id}\` | **权重**: \`${game.model}\` | **Seed**: \`${game.seed}\``, `- **阵容**: ${(game.pod || []).map((d, i) => `S${i} ${d}${i === game.subject_seat ? '(AI)' : ''}`).join(' / ')}`, ''];
     for (const st of (game.steps || [])) {
       const r = reviews[revKey(st)];
       if (!r || (!r.verdict && !r.note)) continue;
@@ -2365,6 +3584,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
   $('copyExport').onclick = () => { navigator.clipboard && navigator.clipboard.writeText($('exportText').value); $('copyExport').textContent = '已复制 ✓'; setTimeout(() => { $('copyExport').textContent = '复制 Markdown'; }, 1400); };
 
   syncLayout();
+  applyFormatUi(currentFormat, false);
   loadStatus();
   loadDecks();
   loadWeights().then(() => {
@@ -2385,9 +3605,9 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     const dg = DEMO_BUNDLE.games[0];
     game = {
       game_id: dg.game_id || 'live_demo',
-      seed: dg.seed || 20261205,
+      seed: dg.seed || 20261211,
       subject_seat: dg.subject_seat ?? 0,
-      model: dg.model || 'champion_iter_008.json',
+      model: dg.model || 'champion_pioneer-v9-latest.json',
       pod: dg.pod || [...selectedPod],
       card_db: dg.card_db || {},
       steps: [{ type: 'decision', ...dg.steps[0] }],
@@ -2397,7 +3617,7 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
     };
     cursor = 0;
     renderAll();
-    $('commentaryBox').innerHTML = '👋 <strong>预览模式已加载首步实景</strong>：你可以直接试玩上方 <strong>Google Drive 权重导入 / Moxfield 套牌导入 / 4 席阵容选择</strong>，或点击「<strong>▶ 开始实时推演</strong>」观看 8 步模拟 SSE 直播流！';
+    $('commentaryBox').innerHTML = '👋 <strong>预览模式已加载真实先驱 1v1 首步实景</strong>：点击「<strong>▶ 单局实时观战</strong>」观看实时 SSE 推演流，或直接拖拽进度条 / 悬停右侧 Prior vs MCTS 选项预览指向箭头！';
   }
 })();
 </script>
@@ -2411,4 +3631,5 @@ const DEMO_BUNDLE = __DEMO_BUNDLE_JSON__;
         .replace("__THEME_BTN__", theme_btn)
         .replace("__IS_PREVIEW__", is_preview)
         .replace("__DEMO_BUNDLE_JSON__", demo_bundle_json)
+        .replace("__DEFAULT_FORMAT__", default_fmt_js)
     )

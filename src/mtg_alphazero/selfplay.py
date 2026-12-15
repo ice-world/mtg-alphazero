@@ -144,7 +144,7 @@ def update_pfsp_stats(
         agent_won = w_seat is not None and w_seat in rec
         seen_stems: set[str] = set()
         for opp_s, spec in enumerate(specs):
-            if opp_s in rec or not isinstance(spec, str) or not spec.startswith("policy|"):
+            if opp_s in rec or not isinstance(spec, str) or not spec.startswith(("policy|", "policy_greedy|")):
                 continue
             stem = Path(spec.split("|", 1)[1]).stem
             if stem in seen_stems:
@@ -276,6 +276,7 @@ def build_league_seat_specs(
     use_pfsp = bool(cfg.get("pfsp_enabled", False))
     pfsp_power = float(cfg.get("pfsp_power", 2.0))
     pfsp_exploiter_prob = float(cfg.get("pfsp_exploiter_prob", 0.15))
+    opp_pol_mode = "policy_greedy" if bool(cfg.get("opp_greedy", False)) else "policy"
 
     def _pick_hist() -> str:
         if not hist_strs:
@@ -302,12 +303,12 @@ def build_league_seat_specs(
             recorded = [s0]
             if stage == 2:
                 past = _pick_hist()
-                specs[s1] = f"policy|{past}" if rng.random() < 0.70 else "forge"
+                specs[s1] = f"{opp_pol_mode}|{past}" if rng.random() < 0.70 else "forge"
             else:
                 u = rng.random()
                 if u < p_hist:
                     past = _pick_hist()
-                    specs[s1] = f"policy|{past}"
+                    specs[s1] = f"{opp_pol_mode}|{past}"
                 elif u < p_hist + p_latest_pol:
                     specs[s1] = f"mcts|{latest_str}"
                     recorded = [0, 1]
@@ -321,14 +322,14 @@ def build_league_seat_specs(
             recorded = sorted([s0, s1])
             if stage == 2:
                 past = _pick_hist()
-                specs[s2] = f"policy|{past}"
+                specs[s2] = f"{opp_pol_mode}|{past}"
             else:
                 u = rng.random()
                 if u < p_hist:
                     past = _pick_hist()
-                    specs[s2] = f"policy|{past}"
+                    specs[s2] = f"{opp_pol_mode}|{past}"
                 elif u < p_hist + p_latest_pol:
-                    specs[s2] = f"policy|{latest_str}"
+                    specs[s2] = f"{opp_pol_mode}|{latest_str}"
                 else:
                     specs[s2] = "forge"
         else:
@@ -340,16 +341,16 @@ def build_league_seat_specs(
             recorded = sorted([s0, s2])
             if stage == 2:
                 past = _pick_hist()
-                specs[s1] = f"policy|{past}"
+                specs[s1] = f"{opp_pol_mode}|{past}"
                 specs[s3] = "forge"
             else:
                 for opp_s in (s1, s3):
                     u = rng.random()
                     if u < p_hist:
                         past = _pick_hist()
-                        specs[opp_s] = f"policy|{past}"
+                        specs[opp_s] = f"{opp_pol_mode}|{past}"
                     elif u < p_hist + p_latest_pol:
-                        specs[opp_s] = f"policy|{latest_str}"
+                        specs[opp_s] = f"{opp_pol_mode}|{latest_str}"
                     else:
                         specs[opp_s] = "forge"
 
@@ -367,17 +368,21 @@ def build_fast_value_jobs(
     brackets: dict[str, list[str]] | None = None,
     num_players: int = 4,
     fast_record_all_seats: bool = False,
+    fast_greedy: bool = False,
 ) -> list[dict[str, Any]]:
     """Build fast policy-only league games (`policy_trainable=False`) to feed the Value head.
 
     Mirrors KataGo's Playout Cap Randomization: runs 6-8x faster than full MCTS games (no tree search),
     recording either partial `policy_rec|latest` seats or symmetric all-seat records (`fast_record_all_seats=True`).
+    When `fast_greedy=True`, seats play `policy_greedy_rec` / `policy_greedy` for low-noise value labels.
     """
     if num_fast_games <= 0:
         return []
     n_pl = int(num_players)
     latest_str = str(Path(latest_model_json).resolve())
     hist_strs = [str(Path(p).resolve()) for p in (history_ckpts or []) if Path(p).is_file()]
+    rec_mode = "policy_greedy_rec" if fast_greedy else "policy_rec"
+    pol_mode = "policy_greedy" if fast_greedy else "policy"
     base = make_selfplay_schedule(decks, num_fast_games, seed ^ 0xFA570001, brackets=brackets, num_players=n_pl)
     rng = random.Random(seed ^ 0xFA57BEEF)
     out: list[dict[str, Any]] = []
@@ -386,47 +391,47 @@ def build_fast_value_jobs(
         specs = ["forge"] * n_pl
         if n_pl == 2:
             s1 = 1 - s0
-            specs[s0] = f"policy_rec|{latest_str}"
+            specs[s0] = f"{rec_mode}|{latest_str}"
             if fast_record_all_seats:
                 past = rng.choice(hist_strs) if hist_strs else latest_str
-                specs[s1] = f"policy_rec|{past}"
+                specs[s1] = f"{rec_mode}|{past}"
                 recorded = [0, 1]
             elif rng.random() < 0.50:
-                specs[s1] = f"policy_rec|{latest_str}"
+                specs[s1] = f"{rec_mode}|{latest_str}"
                 recorded = [0, 1]
             else:
                 past = rng.choice(hist_strs) if hist_strs else latest_str
-                specs[s1] = f"policy|{past}" if rng.random() < 0.50 else "forge"
+                specs[s1] = f"{pol_mode}|{past}" if rng.random() < 0.50 else "forge"
                 recorded = [s0]
         elif n_pl == 3:
             s1 = (s0 + 1) % 3
             s2 = (s0 + 2) % 3
-            specs[s0] = f"policy_rec|{latest_str}"
-            specs[s1] = f"policy_rec|{latest_str}"
+            specs[s0] = f"{rec_mode}|{latest_str}"
+            specs[s1] = f"{rec_mode}|{latest_str}"
             past = rng.choice(hist_strs) if hist_strs else latest_str
             if fast_record_all_seats:
-                specs[s2] = f"policy_rec|{past}"
+                specs[s2] = f"{rec_mode}|{past}"
                 recorded = [0, 1, 2]
             else:
-                specs[s2] = f"policy|{past}" if rng.random() < 0.50 else "forge"
+                specs[s2] = f"{pol_mode}|{past}" if rng.random() < 0.50 else "forge"
                 recorded = sorted([s0, s1])
         else:
             s2 = (s0 + 2) % 4
             s1 = (s0 + 1) % 4
             s3 = (s0 + 3) % 4
             if fast_record_all_seats:
-                specs[s0] = f"policy_rec|{latest_str}"
-                specs[s2] = f"policy_rec|{latest_str}"
+                specs[s0] = f"{rec_mode}|{latest_str}"
+                specs[s2] = f"{rec_mode}|{latest_str}"
                 past1 = rng.choice(hist_strs) if hist_strs else latest_str
                 past2 = rng.choice(hist_strs) if hist_strs else latest_str
-                specs[s1] = f"policy_rec|{past1}"
-                specs[s3] = f"policy_rec|{past2}"
+                specs[s1] = f"{rec_mode}|{past1}"
+                specs[s3] = f"{rec_mode}|{past2}"
                 recorded = [0, 1, 2, 3]
             else:
-                specs[s0] = f"policy_rec|{latest_str}"
-                specs[s2] = f"policy_rec|{latest_str}"
+                specs[s0] = f"{rec_mode}|{latest_str}"
+                specs[s2] = f"{rec_mode}|{latest_str}"
                 past = rng.choice(hist_strs) if hist_strs else latest_str
-                specs[s1] = f"policy|{past}"
+                specs[s1] = f"{pol_mode}|{past}"
                 specs[s3] = "forge"
                 recorded = sorted([s0, s2])
         out.append(
@@ -511,9 +516,40 @@ def mcts_jvm_props(
         f"-Daz.mcts.oppTurnLookaheadProb={float(mcts_cfg.get('opp_turn_lookahead_prob', 0.0)):.4f}",
         f"-Daz.mcts.playoutCapFullProb={full_prob:.4f}",
         f"-Daz.mcts.playoutCapFastSims={fast_sims}",
+        f"-Daz.mcts.leafAbsWeight={float(mcts_cfg.get('leaf_abs_weight', 0.0)):.4f}",
+        f"-Daz.mcts.oneCycleLookahead={str(bool(mcts_cfg.get('one_cycle_lookahead', False))).lower()}",
+        f"-Daz.mcts.combatLookahead={str(bool(mcts_cfg.get('combat_lookahead', False))).lower()}",
+        f"-Daz.mcts.guardTrivialBypass={str(bool(mcts_cfg.get('guard_trivial_bypass', False))).lower()}",
+        f"-Daz.mcts.gameBudgetSec={float(mcts_cfg.get('game_budget_sec', 0.0)):.2f}",
+        f"-Daz.combat.disableNative={str(bool(mcts_cfg.get('disable_combat_native', False))).lower()}",
+        f"-Daz.combat.arProposal={str(bool(mcts_cfg.get('combat_ar_proposal', False))).lower()}",
     ]
+    if "combat_ar_proposal_count" in mcts_cfg:
+        props.append(f"-Daz.combat.arProposalCount={int(mcts_cfg['combat_ar_proposal_count'])}")
+    meta_dir = mcts_cfg.get("metagame_dir")
+    if meta_dir:
+        mp = Path(str(meta_dir))
+        if not mp.is_absolute():
+            mp = (REPO_ROOT / mp).resolve()
+        props.append(f"-Daz.mcts.metagameDir={mp}")
+    meta_excl = mcts_cfg.get("metagame_exclude")
+    if meta_excl:
+        if isinstance(meta_excl, (list, tuple, set)):
+            excl_str = ",".join(str(x).strip() for x in meta_excl if str(x).strip())
+        else:
+            excl_str = str(meta_excl).strip()
+        if excl_str:
+            props.append(f"-Daz.mcts.metagameExclude={excl_str}")
+    if "unknown_brew_prior" in mcts_cfg:
+        props.append(f"-Daz.mcts.unknownBrewPrior={float(mcts_cfg['unknown_brew_prior']):.4f}")
+    if bool(mcts_cfg.get("v9_only_search", False)):
+        props.append("-Daz.mcts.v9OnlySearch=true")
+    if "non_v9_nn_value_weight_cap" in mcts_cfg:
+        props.append(f"-Daz.mcts.nonV9NnValueWeightCap={float(mcts_cfg['non_v9_nn_value_weight_cap']):.4f}")
     if "learned_mulligan" in mcts_cfg:
         props.append(f"-Daz.mulligan.learned={str(bool(mcts_cfg['learned_mulligan'])).lower()}")
+    if "sub_surface_greedy" in mcts_cfg:
+        props.append(f"-Daz.policy.subSurfaceGreedy={str(bool(mcts_cfg['sub_surface_greedy'])).lower()}")
     return props
 
 
@@ -733,6 +769,7 @@ def run_selfplay_iteration(
     game_format: str = "Commander",
     num_players: int = 4,
     fast_record_all_seats: bool = False,
+    fast_greedy: bool = False,
     pfsp_ckpt_stats: dict[str, dict[str, Any]] | None = None,
     pfsp_deck_stats: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -775,6 +812,7 @@ def run_selfplay_iteration(
         brackets=brackets,
         num_players=n_players,
         fast_record_all_seats=fast_record_all_seats,
+        fast_greedy=fast_greedy,
     )
 
     if int(num_shards) > 1:
@@ -970,6 +1008,7 @@ def run_teacher_corpus(
     brackets: dict[str, list[str]] | None = None,
     v5_teacher: bool = False,
     v8_teacher: bool = False,
+    v9_teacher: bool = False,
     game_format: str = "Commander",
     num_players: int = 4,
 ) -> dict[str, Any]:
@@ -1006,7 +1045,7 @@ def run_teacher_corpus(
         else:
             pending.append((c_idx, c_jobs))
 
-    tag_suffix = "-v8" if v8_teacher else ("-v5" if v5_teacher else "")
+    tag_suffix = "-v9" if v9_teacher else ("-v8" if v8_teacher else ("-v5" if v5_teacher else ""))
     print(
         f"[teacher{tag_suffix}] {game_format} {n_players}P | target={num_games} games ({len(decks)} decks"
         f"{f', {len(brackets)} brackets' if brackets else ''}) in {total_chunks} chunks (size={csize}) | "
@@ -1020,11 +1059,13 @@ def run_teacher_corpus(
         f"-Daz.teacher.priorityRate={priority_rate:.4f}",
         f"-Daz.teacher.combatRate={combat_rate:.4f}",
     ]
-    if v5_teacher or v8_teacher:
+    if v5_teacher or v8_teacher or v9_teacher:
         mcts_props.append("-Daz.teacher.v5=true")
         mcts_props.append("-Daz.mulligan.learned=true")
     if v8_teacher:
         mcts_props.append("-Daz.teacher.v8=true")
+    if v9_teacher:
+        mcts_props.append("-Daz.teacher.v9=true")
 
     def _run_one_chunk(c_idx: int, c_jobs: list[dict[str, Any]]) -> dict[str, Any]:
         c_dir = out_dir / f"chunk_{c_idx:04d}"

@@ -550,9 +550,7 @@ def test_studio_defaults_v5_and_clock_extra() -> None:
 
     cfg = _load_default_mcts_cfg()
     assert cfg.get("gumbel") is True
-    assert cfg.get("gumbel_min_max_norm") is True
-    assert cfg.get("belief_determinize") is True
-    assert "learned_mulligan" in cfg
+    assert cfg.get("learned_mulligan") is True
 
 
 def test_github_release_auto_sync_and_token_redaction(tmp_path: Path) -> None:
@@ -610,7 +608,7 @@ def test_github_release_auto_sync_and_token_redaction(tmp_path: Path) -> None:
         patch("urllib.request.build_opener", return_value=_FakeOpener()),
     ):
         # 1. Initial sync -> Iter 5 downloaded
-        r1 = sync_github_release_weights(dest_dir=wdir, repo="ice-world/mtg-alphazero", tag="v5-latest", token="ghp_secret_dummy_token")
+        r1 = sync_github_release_weights(dest_dir=wdir, repo="ice-world/mtg-alphazero", tag="v5-latest", token="test_dummy_pat_value")
         assert r1["ok"] is True and r1["updated"] is True
         assert r1["weight"]["iteration"] == 5
         assert state["dl_calls"] == 1
@@ -702,5 +700,188 @@ def test_forge_multiface_card_name_normalization_and_staging(tmp_path: Path) -> 
     assert "Soporific Springs" not in staged_txt
     assert "1 Wear // Tear\n" in staged_txt
     assert "1 Bonecrusher Giant\n" in staged_txt
+
+
+def test_pioneer_1v1_deck_parse_catalog_and_http_api(tmp_path: Path) -> None:
+    from mtg_alphazero.deck_import import (
+        delete_custom_deck,
+        list_all_decks,
+        parse_decklist_text,
+        save_custom_deck,
+        stage_pod_decks,
+    )
+    from mtg_alphazero.model import build_model
+
+    # 1. Pioneer 60-card parsing: allows 4-of, warns on 5-of, keeps [Sideboard], NO [Commander]
+    pioneer_txt = (
+        "[Main]\n"
+        "4 Monastery Swiftspear\n"
+        "4 Lightning Strike\n"
+        "5 Play with Fire\n"
+        "47 Mountain\n"
+        "[Sideboard]\n"
+        "2 Fry\n"
+    )
+    parsed = parse_decklist_text(pioneer_txt, name="MyBurn", game_format="pioneer")
+    assert parsed["format"] == "Constructed"
+    assert parsed["valid_structure"] is True
+    assert parsed["total_count"] == 60
+    assert parsed["sideboard_count"] == 2
+    assert "[Commander]" not in parsed["dck_text"]
+    assert "[Sideboard]" in parsed["dck_text"]
+    assert any("4 张上限" in w for w in parsed["warnings"])
+    assert not any("指挥官" in w for w in parsed["warnings"])
+
+    # 2. Save, list (16 built-in + 1 custom), stage, and delete Pioneer custom deck
+    custom_dir = tmp_path / "custom_decks"
+    saved = save_custom_deck(pioneer_txt, name="StudioBurnTest", custom_dir=custom_dir, game_format="pioneer")
+    assert saved["id"] == "StudioBurnTest"
+    assert saved["format"] == "Constructed"
+    all_p = list_all_decks(custom_dir=custom_dir, game_format="pioneer")
+    ids = {d["id"] for d in all_p}
+    assert {"GruulVehicles", "SelesnyaAngels", "MonoBlackDemons", "AzoriusControl", "StudioBurnTest"}.issubset(ids)
+    assert len(all_p) >= 17
+    by_id = {d["id"]: d for d in all_p}
+    assert by_id["GruulVehicles"]["split"] == "dev"
+    assert by_id["MonoBlackDemons"]["split"] == "transfer"
+    assert by_id["MonoBlackDemons"].get("tier") == "T1"
+
+    staged = stage_pod_decks(["StudioBurnTest", "GruulVehicles"], tmp_path / "stage_p", custom_dir=custom_dir, game_format="pioneer")
+    assert (staged / "StudioBurnTest.dck").is_file()
+    assert (staged / "GruulVehicles.dck").is_file()
+    assert delete_custom_deck("StudioBurnTest", custom_dir=custom_dir, game_format="pioneer") is True
+
+    # 3. HTTP server Pioneer endpoints + V9 arch_tag metadata detection
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir(parents=True)
+    m9 = build_model({"arch": "v9_transformer", "hidden_dim": 32, "num_layers": 1, "num_heads": 4, "ffn_dim": 64})
+    m9.export_onnx_v5(weights_dir / "v9_test.json", metadata={"iteration": 3})
+
+    server, _ = create_studio_server(
+        host="127.0.0.1",
+        port=0,
+        custom_decks_dir=custom_dir,
+        weights_dir=weights_dir,
+        sessions_dir=tmp_path / "sessions",
+        art_cache_dir=tmp_path / "art",
+        default_format="pioneer",
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        p_decks = json.loads(urllib.request.urlopen(f"{base}/api/decks?format=pioneer", timeout=5).read())
+        assert p_decks["format"] == "Constructed"
+        assert len(p_decks["decks"]) >= 25
+
+        w_res = json.loads(urllib.request.urlopen(f"{base}/api/weights", timeout=5).read())
+        v9_rows = [w for w in w_res["weights"] if w["name"] == "v9_test.json"]
+        assert len(v9_rows) == 1
+        assert v9_rows[0]["is_v9"] is True
+        assert v9_rows[0]["arch_tag"] == "V9 Pioneer"
+        assert v9_rows[0]["deck_dim"] == 56
+
+        imp_req = urllib.request.Request(
+            f"{base}/api/decks/import-text",
+            data=json.dumps({"text": pioneer_txt, "name": "HttpPioneerBurn", "format": "pioneer"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        imp = json.loads(urllib.request.urlopen(imp_req, timeout=5).read())
+        assert imp["ok"] is True and imp["deck"]["format"] == "Constructed"
+
+        del_req = urllib.request.Request(f"{base}/api/decks/HttpPioneerBurn?format=pioneer", method="DELETE")
+        del_res = json.loads(urllib.request.urlopen(del_req, timeout=5).read())
+        assert del_res["ok"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_pioneer_1v1_live_forge_duel_and_batch_bench(tmp_path: Path) -> None:
+    """Live Forge end-to-end verification of Pioneer 1v1 single duel + Swap-Sides batch benchmark + replay bundle."""
+    from mtg_alphazero.forge_env import JAVA_DIR, resolve_forge_dir
+    from mtg_alphazero.model import build_model
+
+    try:
+        forge_dir = resolve_forge_dir()
+    except Exception:
+        pytest.skip("Local Forge checkout not available")
+    if not (forge_dir / "forge-gui-desktop" / "target" / "classes").is_dir() or not (JAVA_DIR / "java.args").is_file():
+        pytest.skip("Forge or Java overlay not compiled")
+
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir(parents=True)
+    m9 = build_model({"arch": "v9_transformer", "hidden_dim": 32, "num_layers": 1, "num_heads": 4, "ffn_dim": 64})
+    w_json = weights_dir / "v9_smoke.json"
+    m9.export_onnx_v5(w_json, metadata={"iteration": 1})
+
+    server, _ = create_studio_server(
+        host="127.0.0.1",
+        port=0,
+        forge_dir=forge_dir,
+        custom_decks_dir=tmp_path / "decks",
+        weights_dir=weights_dir,
+        sessions_dir=tmp_path / "sessions",
+        art_cache_dir=tmp_path / "art",
+        default_format="pioneer",
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Run 1-pair (2 games) Swap-Sides batch benchmark via HTTP API (policy-only for fast CI runtime)
+        start_req = urllib.request.Request(
+            f"{base}/api/bench/start",
+            data=json.dumps(
+                {
+                    "pod": ["GruulVehicles", "SelesnyaAngels"],
+                    "weight_path": str(w_json),
+                    "opponent_mode": "forge",
+                    "pairs": 1,
+                    "use_mcts": False,
+                    "sims": 4,
+                    "nn_value_weight": 0.65,
+                    "seed": 20261211,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        started = json.loads(urllib.request.urlopen(start_req, timeout=10).read())
+        assert started["ok"] is True
+        bid = started["bench"]["bench_id"]
+
+        deadline = time.time() + 90.0
+        bench = started["bench"]
+        while bench["status"] == "running" and time.time() < deadline:
+            time.sleep(0.6)
+            bench = json.loads(urllib.request.urlopen(f"{base}/api/bench/{bid}", timeout=10).read())["bench"]
+
+        assert bench["status"] == "finished", f"Batch benchmark did not finish cleanly: {bench}"
+        assert bench["completed_pairs"] == 1
+        assert bench["natural_games"] == 2
+        assert bench["matched_opening_hands"] == 1
+        assert bench["h2h_total_games"] == 2
+        p0 = bench["pairs"][0]
+        assert p0["game_a"]["has_replay"] is True
+        assert p0["game_b"]["has_replay"] is True
+
+        # Verify instant replay loading for Game A
+        bundle = json.loads(urllib.request.urlopen(f"{base}/api/bench/{bid}/game/p00_a/bundle", timeout=10).read())
+        assert len(bundle["games"]) == 1
+        g0 = bundle["games"][0]
+        assert len(g0["steps"]) > 0
+        st0 = g0["steps"][0]
+        assert len(st0["seats"]) == 2
+        # Verify zero hidden-information leakage: opponent seat has NO hand array
+        for seat in st0["seats"]:
+            if seat["seat"] != st0["actor_seat"]:
+                assert "hand" not in seat
+    finally:
+        server.shutdown()
+        server.server_close()
 
 

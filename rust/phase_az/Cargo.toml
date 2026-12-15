@@ -1,0 +1,42 @@
+[package]
+name = "phase-az"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust phase.rs AlphaZero bridge, V9 feature encoder, and ONNX Runtime evaluator"
+
+[features]
+default = []
+serve = ["dep:server-core", "dep:tokio", "dep:axum", "dep:futures-util"]
+
+[dependencies]
+engine = { package = "phase-engine", path = "../../.runtime/phase/crates/engine" }
+phase-ai = { path = "../../.runtime/phase/crates/phase-ai" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.9"
+rand_chacha = "0.9"
+rayon = "1"
+flate2 = "1"
+clap = { version = "4", features = ["derive"] }
+mimalloc = { version = "0.1", default-features = false }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "api-20"] }
+ndarray = "0.17"
+server-core = { path = "../../.runtime/phase/crates/server-core", optional = true }
+tokio = { version = "1", features = ["full"], optional = true }
+axum = { version = "0.8", features = ["ws"], optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package.libmimalloc-sys]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+debug = 0
+strip = "debuginfo"
+

@@ -2095,10 +2095,13 @@ def test_v5_cu_budget_tracker_and_onnx_bundle_copy(tmp_path: Path) -> None:
     assert info["onnx_ready"] is True and info["iteration"] == 1
 
 
-def test_sharded_arena_pair_aggregation() -> None:
-    """Verify sharded Arena pair aggregation matches combined records exactly."""
+def test_v5_cluster_sharded_arena_and_colab_mcp_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify sharded Arena pair aggregation, code bundle packaging, and ColabMcpClient SSE parsing."""
+    import tarfile
     from mtg_alphazero.arena import summarize_pair_records
+    from mtg_alphazero.colab_mcp import ColabMcpClient, build_code_bundle
 
+    # 1. Exact paired stats aggregation across 3 shards matches combined records
     pairs = [
         {"pair_idx": i, "deck": ["ArmForBattle", "ElvenEmpire", "ReapTheTides", "SneakAttack"][i % 4],
          "same_openings_and_first": True, "same_kept_hands": (i % 2 == 0),
@@ -2113,6 +2116,43 @@ def test_sharded_arena_pair_aggregation() -> None:
     assert merged["cand_wins"] == direct["cand_wins"]
     assert merged["base_wins"] == direct["base_wins"]
     assert merged["mcnemar_p"] == direct["mcnemar_p"]
+
+    # 2. Pure code bundle excludes .runtime / caches and stays lightweight (<5 MB)
+    code_tar = build_code_bundle(tmp_path / "code.tar.gz")
+    assert code_tar.is_file() and code_tar.stat().st_size < 5 * 1024 * 1024
+    with tarfile.open(code_tar, "r:gz") as tf:
+        names = tf.getnames()
+    assert "configs/v5.json" in names and "pyproject.toml" in names
+    assert not any(".runtime" in n or "__pycache__" in n for n in names)
+
+    # 3. ColabMcpClient parses SSE text/event-stream responses cleanly without leaking tokens
+    class _FakeResp:
+        def __init__(self, ct: str, body: str) -> None:
+            self.headers = {"Content-Type": ct}
+            self._body = body.encode("utf-8")
+        def read(self) -> bytes:
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def _fake_urlopen(req, timeout=20):
+        if "oauth2.googleapis.com" in req.full_url:
+            return _FakeResp("application/json", json.dumps({"access_token": "tok_test", "expires_in": 3600}))
+        sse = (
+            'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"message":"hi"}}\n\n'
+            'event: message\ndata: {"id":1,"jsonrpc":"2.0","result":{"structuredContent":{"stdout":"OK\\n","session":"rt/sessions/s1"}}}\n\n'
+        )
+        return _FakeResp("text/event-stream", sse)
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    client = ColabMcpClient(
+        adc={"client_id": "cid", "client_secret": "csec", "refresh_token": "rtok", "quota_project_id": "proj-1"}
+    )
+    out = client.execute_code("print('OK')", runtime="runtimes/test")
+    assert out["stdout"] == "OK\n"
+    assert out["session"] == "rt/sessions/s1"
 
 
 def test_streaming_compact_replay_buffer_equivalence(tmp_path: Path) -> None:
@@ -2203,3 +2243,263 @@ def test_streaming_compact_replay_buffer_equivalence(tmp_path: Path) -> None:
     assert float(batch["mcts_pi"][1].sum().item()) == 0.0
 
 
+def test_v9_anchor_subchoice_bc_targets_only_sub_surfaces(tmp_path: Path) -> None:
+    """Verify anchor_subchoice_bc_weight trains on Stage 0 anchor sub-decisions (mulligan/target/choice) only."""
+    from mtg_alphazero.features import V5_ACTION_DIM, V5_ENTITY_DIM, V5_GLOBAL_DIM, V5_OPP_DIM
+    from mtg_alphazero.model import AlphaZeroV5TransformerNet
+
+    sp_dir = tmp_path / "selfplay"
+    sp_dir.mkdir(parents=True)
+    (sp_dir / "games_summary.jsonl").write_text(
+        json.dumps({"id": "sp0", "seat": 0, "win": 1, "winner_seat": 0, "turns": 6, "ending": "won", "num_players": 2}) + "\n",
+        encoding="utf-8",
+    )
+    anc_dir = tmp_path / "anchor" / "chunk_0000"
+    anc_dir.mkdir(parents=True)
+    (anc_dir / "games_summary.jsonl").write_text(
+        json.dumps({"id": "t0", "seat": 0, "win": 1, "winner_seat": 0, "turns": 6, "ending": "won", "num_players": 2}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _row(gid: str, surface: str, searched: bool, teacher: bool, chosen: int) -> dict[str, Any]:
+        return {
+            "game_id": gid,
+            "seat": 0,
+            "turn": 2,
+            "surface": surface,
+            "state": [0.1] * V5_GLOBAL_DIM,
+            "opponents": [[0.2] * V5_OPP_DIM for _ in range(3)],
+            "seat_alive": [1.0, 1.0, 0.0, 0.0],
+            "entities": [[0.25] * V5_ENTITY_DIM for _ in range(4)],
+            "actions": [[0.1 * (j + 1)] * V5_ACTION_DIM for j in range(3)],
+            "offsets": [0.0, 0.0, 0.0],
+            "target_seats": [-1, 1, -1],
+            "target_entities": [-1, 0, 1],
+            "group_ids": [0, 1, 2],
+            "chosen": chosen,
+            "searched": searched,
+            "teacher": teacher,
+            "mcts_pi": [0.1, 0.8, 0.1] if searched else None,
+            "prior_pi": [0.3, 0.4, 0.3],
+        }
+
+    (sp_dir / "trajectories.jsonl").write_text(
+        "".join(json.dumps(_row("sp0", "priority", True, False, 1)) + "\n" for _ in range(4)),
+        encoding="utf-8",
+    )
+    # Anchor game has 3 priority/attack/block rows (must be ignored by anchor sub-choice BC)
+    # and 3 sub-choice rows (mulligan, target, choice -> must be counted and trained!).
+    anc_rows = [
+        _row("t0", "priority", False, True, 1),
+        _row("t0", "attack", False, True, 0),
+        _row("t0", "block", False, True, 0),
+        _row("t0", "mulligan", False, True, 0),
+        _row("t0", "target", False, True, 1),
+        _row("t0", "choice", False, True, 2),
+    ]
+    (anc_dir / "trajectories.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in anc_rows),
+        encoding="utf-8",
+    )
+
+    ds = load_replay_window([sp_dir], anchor_value_dirs=[tmp_path / "anchor"], anchor_max_games=1)
+    model = AlphaZeroV5TransformerNet(hidden_dim=32, num_layers=1, num_heads=4, ffn_dim=64)
+    rep = train_alphazero_step(
+        model,
+        ds,
+        train_cfg={
+            "epochs": 1,
+            "batch_size": 16,
+            "lr": 1e-3,
+            "val_frac": 0.0,
+            "max_value_steps_per_game": 2,
+            "anchor_subchoice_bc_weight": 0.25,
+            "awr_weight": 0.0,
+            "awr_kl_weight": 0.15,
+        },
+        device="cpu",
+        seed=7,
+    )
+    # Even with max_value_steps_per_game=2, ALL 3 anchor sub-choices (mulligan, target, choice) are preserved & trained,
+    # while anchor priority/attack/block are NOT counted in anchor_sub_n!
+    assert rep["final"]["anchor_sub_n"] == 3
+    assert rep["final"]["anchor_sub_bc_loss"] > 0.0
+    assert np.isfinite(rep["final"]["loss"])
+
+
+def test_v9_val_gate_min_weight_prevents_static_collapse():
+    from mtg_alphazero.cli import _nn_value_weight_for_iter
+
+    cfg = {
+        "nn_value_weight_start": 0.65,
+        "pretrain_nn_value_weight_start": 0.65,
+        "nn_value_weight_max": 0.90,
+        "nn_value_weight_cap": 0.90,
+        "nn_value_warmup_iters": 6,
+        "val_gate_nn_value": True,
+        "val_gate_min_weight": 0.45,
+        "val_gate_min_gap": 0.08,
+        "val_gate_full_gap": 0.28,
+        "val_gate_max_loss": 0.68,
+        "val_gate_good_loss": 0.58,
+        "val_gate_min_acc": 0.56,
+        "val_gate_regression_tol": 0.08,
+        "val_gate_regression_span": 0.10,
+    }
+    st_floor = {
+        "history": [
+            {"train_final": {"val_games": 80, "val_value_loss": 0.685, "val_seat_win_acc": 0.64, "val_v_gap": 0.35}}
+        ]
+    }
+    assert _nn_value_weight_for_iter(cfg, iteration=4, state=st_floor, num_players=2) == 0.45
+
+    st_good = {
+        "history": [
+            {"train_final": {"val_games": 100, "val_value_loss": 0.57, "val_seat_win_acc": 0.70, "val_v_gap": 0.50}}
+        ]
+    }
+    assert _nn_value_weight_for_iter(cfg, iteration=7, state=st_good, num_players=2) == 0.90
+
+    st_random = {
+        "history": [
+            {"train_final": {"val_games": 80, "val_value_loss": 0.70, "val_seat_win_acc": 0.64, "val_v_gap": 0.35}}
+        ]
+    }
+    assert _nn_value_weight_for_iter(cfg, iteration=4, state=st_random, num_players=2) == 0.0
+    st_low_acc = {
+        "history": [
+            {"train_final": {"val_games": 80, "val_value_loss": 0.62, "val_seat_win_acc": 0.52, "val_v_gap": 0.35}}
+        ]
+    }
+    assert _nn_value_weight_for_iter(cfg, iteration=4, state=st_low_acc, num_players=2) == 0.0
+
+
+def test_v9_ref_kl_anchors_unsearched_without_blocking_mcts():
+    import copy
+    from mtg_alphazero.model import AlphaZeroV5TransformerNet
+    from mtg_alphazero.replay_buffer import AlphaZeroReplayDataset, ReplaySample
+    from mtg_alphazero.train import train_alphazero_step
+
+    torch.manual_seed(20261211)
+    model = AlphaZeroV5TransformerNet(
+        global_dim=52,
+        opp_dim=30,
+        entity_dim=82,
+        action_dim=62,
+        hidden_dim=64,
+        num_layers=2,
+        num_heads=4,
+        ffn_dim=128,
+        deck_dim=56,
+        belief_dim=10,
+        hand_sem_dim=32,
+        deck_belief_dim=56,
+        oracle_priv_dim=52,
+    )
+    ref_model = copy.deepcopy(model)
+    ref_before = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
+
+    samples = []
+    rng = np.random.default_rng(7)
+    for i in range(10):
+        is_s = i < 4
+        s = ReplaySample(
+            state=rng.normal(0.0, 0.2, size=(52,)).astype(np.float32),
+            opponents=rng.normal(0.0, 0.2, size=(3, 30)).astype(np.float32),
+            seat_alive=np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            entities=rng.normal(0.0, 0.2, size=(4, 82)).astype(np.float32),
+            self_deck=rng.normal(0.0, 0.2, size=(56,)).astype(np.float32),
+            actions=rng.normal(0.0, 0.2, size=(3, 62)).astype(np.float32),
+            offsets=np.zeros((3,), dtype=np.float32),
+            target_seats=np.full((3,), -1, dtype=np.int64),
+            target_entities=np.full((3,), -1, dtype=np.int64),
+            group_ids=np.arange(3, dtype=np.int64),
+            mcts_pi=np.array([0.85, 0.10, 0.05], dtype=np.float32) if is_s else None,
+            prior_pi=np.array([0.34, 0.33, 0.33], dtype=np.float32),
+            chosen=0 if is_s else 1,
+            searched=is_s,
+            policy_trainable=True,
+            is_teacher=False,
+            outcome_z=1.0 if (i % 2 == 0) else -1.0,
+            winner_seat_rel=0 if (i % 2 == 0) else 1,
+            elim_rank=-1,
+            turns_remaining_log=0.0,
+            mcts_q=0.0,
+            nn_v_old=0.0,
+            turn=3,
+            game_key=f"g{i}",
+            surface="priority",
+            is_v5=True,
+            is_v9=True,
+        )
+        samples.append(s)
+
+    ds = AlphaZeroReplayDataset(samples)
+    rep = train_alphazero_step(
+        model=model,
+        dataset=ds,
+        train_cfg={
+            "epochs": 2,
+            "batch_size": 10,
+            "lr": 1e-3,
+            "val_frac": 0.0,
+            "val_min_games": 0,
+            "policy_loss_weight": 1.0,
+            "value_loss_weight": 0.1,
+            "entropy_weight": 0.0,
+            "awr_weight": 0.0,
+            "awr_kl_weight": 0.0,
+            "ref_kl_weight": 0.35,
+            "state_noise_std": 0.0,
+            "entity_dropout": 0.0,
+            "ema_decay": 0.0,
+        },
+        device="cpu",
+        seed=123,
+        nn_value_weight=0.70,
+        ref_model=ref_model,
+    )
+    assert np.isfinite(rep["final"]["loss"])
+    assert rep["final"]["ref_kl"] > 0.0
+    assert rep["final"]["mcts_top1_acc"] >= 0.0
+    for k, v in ref_model.state_dict().items():
+        assert torch.equal(v.cpu(), ref_before[k].cpu()), f"ref_model param mutated: {k}"
+
+
+
+
+
+def test_cap_replay_sample_actions_bounds_combinatorial_explosion() -> None:
+    from mtg_alphazero.replay_buffer import MAX_REPLAY_ACTIONS, _cap_replay_sample_actions
+
+    n_act = 2048
+    actions = np.arange(n_act * 4, dtype=np.float16).reshape(n_act, 4)
+    offsets = np.linspace(-1.0, 1.0, n_act, dtype=np.float32)
+    target_seats = np.full(n_act, -1, dtype=np.int8)
+    target_entities = np.arange(n_act, dtype=np.int16)
+    group_ids = np.arange(n_act, dtype=np.int16)
+    prior_pi = np.full(n_act, 1.0 / n_act, dtype=np.float32)
+    prior_pi[777] = 0.25
+    prior_pi /= prior_pi.sum()
+    mcts_pi = np.zeros(n_act, dtype=np.float32)
+    mcts_pi[1960] = 0.65
+    mcts_pi[5] = 0.35
+
+    a_c, o_c, ts_c, te_c, g_c, m_c, p_c, ch_c = _cap_replay_sample_actions(
+        actions, offsets, target_seats, target_entities, group_ids, mcts_pi, prior_pi, 1960
+    )
+    assert a_c.shape == (MAX_REPLAY_ACTIONS, 4)
+    assert o_c.shape == (MAX_REPLAY_ACTIONS,)
+    assert ts_c.shape == (MAX_REPLAY_ACTIONS,)
+    assert g_c.shape == (MAX_REPLAY_ACTIONS,)
+    assert int(te_c[ch_c]) == 1960
+    assert int(te_c[0]) == 0 and int(te_c[-1]) == n_act - 1
+    assert 5 in set(te_c.tolist())
+    assert abs(float(p_c.sum()) - 1.0) < 1e-5
+    assert m_c is not None and abs(float(m_c.sum()) - 1.0) < 1e-5
+
+    # Normal <= MAX_REPLAY_ACTIONS is an exact no-op
+    a_s, *_rest, ch_s = _cap_replay_sample_actions(
+        actions[:64], offsets[:64], target_seats[:64], target_entities[:64], group_ids[:64], None, prior_pi[:64], 17
+    )
+    assert a_s.shape == (64, 4) and ch_s == 17

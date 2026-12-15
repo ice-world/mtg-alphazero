@@ -1,7 +1,11 @@
 package forge.ai.anvil;
 
+import forge.card.CardRules;
+import forge.card.CardType;
+import forge.card.ColorSet;
 import forge.card.mana.ManaCost;
 import forge.card.mana.ManaCostShard;
+import forge.deck.CardPool;
 import forge.game.Game;
 import forge.game.GameObject;
 import forge.game.GameType;
@@ -16,6 +20,7 @@ import forge.game.cost.CostSacrifice;
 import forge.game.keyword.Keyword;
 import forge.game.phase.PhaseType;
 import forge.game.player.Player;
+import forge.game.player.PlayerView;
 import forge.game.spellability.AbilityManaPart;
 import forge.game.spellability.SpellAbility;
 import forge.game.spellability.SpellAbilityStackInstance;
@@ -24,14 +29,17 @@ import forge.game.staticability.StaticAbility;
 import forge.game.staticability.StaticAbilityMode;
 import forge.game.trigger.Trigger;
 import forge.game.zone.ZoneType;
+import forge.item.PaperCard;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Strictly player-visible state encoding across any 2-4 player MTG format (Commander, Constructed, Brawl, etc.):
  * - V4: 28 global + 3x16 opponents + Top-24x52 visible entities + 44-dim action features
- * - V5: 44 global + 3x20 opponents + Top-64x80 visible entities (24 core + 24 AST + 32 Hybrid Text)
- *       + 56-dim action/pointer features + 8-dim Cardsformer post-action state delta snapshot
- * Aligned 1-to-1 with src/mtg_alphazero/features.py. NEVER reads opponents' hidden hands or unknown library order.
+ * - V5/V8: 44 global + 3x20/26 opponents + Top-64x80 visible entities + 56-dim action features
+ * - V9: 52 global + 3x30 opponents + 56d order-invariant [SELF_DECK] + Top-64x82 entities (incl. revealed opp hand)
+ *       + 62-dim action features + training-only offline OppDeckBelief/OppHandSem/52d Oracle Critic targets.
+ * Aligned 1-to-1 with src/mtg_alphazero/features.py. NEVER reads opponents' hidden hands or unknown library order in inference.
  */
 public final class EdhFeatures {
     public static final int STATE_DIM = 24;
@@ -58,20 +66,36 @@ public final class EdhFeatures {
     public static final int V7_BELIEF_DIM = 3;
     public static final int V8_BELIEF_DIM = 6;
 
-    // V8 100%-PUBLIC per-game opponent behavioral history (NEVER reads hidden hands or library order!)
+    // V9 Schema constants (aligned 1-to-1 with src/mtg_alphazero/features.py)
+    public static final int V9_GLOBAL_DIM = 52;
+    public static final int V9_OPP_DIM = 30;
+    public static final int V9_ENTITY_DIM = 82;
+    public static final int V9_DECK_STRUCT_DIM = 24;
+    public static final int V9_DECK_SEM_DIM = V5_TEXT_EMB_DIM;
+    public static final int V9_DECK_DIM = 56;
+    public static final int V9_ACTION_DIM = 62;
+    public static final int V9_BELIEF_DIM = 10;
+    public static final int V9_HAND_SEM_DIM = V5_TEXT_EMB_DIM;
+    public static final int V9_DECK_BELIEF_DIM = 56;
+    public static final int V9_ORACLE_PRIV_DIM = 52;
+    public static final int ZONE_OPP_REVEALED_HAND = 7;
+
+    // V8/V9 100%-PUBLIC per-game opponent behavioral history (NEVER reads hidden hands or library order!)
     private static int pubHistLastTurn = -1;
     private static int pubHistLastActiveSeat = -1;
     private static final int[] pubConsecOpenManaPasses = new int[4];
     private static final int[] pubCurTurnSpells = new int[4];
     private static final int[] pubPrevTurnSpells = new int[4];
     private static final int[] pubLastOpenMana = new int[4];
+    private static final int[] pubTurnsTaken = new int[4];
+    private static final int[] pubCastOnOtherTurn = new int[4];
     private static final int[][] pubTargetedTurn = new int[4][4];
 
     static {
         resetPublicHistory();
     }
 
-    /** Reset strictly public per-game behavioral history at the start of each live EDH game. */
+    /** Reset strictly public per-game behavioral history at the start of each live game. */
     public static void resetPublicHistory() {
         pubHistLastTurn = -1;
         pubHistLastActiveSeat = -1;
@@ -79,6 +103,8 @@ public final class EdhFeatures {
         Arrays.fill(pubCurTurnSpells, 0);
         Arrays.fill(pubPrevTurnSpells, 0);
         Arrays.fill(pubLastOpenMana, 0);
+        Arrays.fill(pubTurnsTaken, 0);
+        Arrays.fill(pubCastOnOtherTurn, -1);
         for (int i = 0; i < 4; i++) {
             Arrays.fill(pubTargetedTurn[i], -1);
         }
@@ -106,26 +132,35 @@ public final class EdhFeatures {
         int actSeat = active != null ? reg.indexOf(active) : -1;
 
         if (actSeat >= 0 && actSeat < 4) {
-            if (pubHistLastActiveSeat >= 0 && pubHistLastActiveSeat < 4
-                && (actSeat != pubHistLastActiveSeat || turn != pubHistLastTurn)) {
-                int prev = pubHistLastActiveSeat;
-                pubPrevTurnSpells[prev] = pubCurTurnSpells[prev];
-                if (pubLastOpenMana[prev] >= 2 && pubCurTurnSpells[prev] <= 1) {
-                    pubConsecOpenManaPasses[prev] = Math.min(8, pubConsecOpenManaPasses[prev] + 1);
-                } else {
-                    pubConsecOpenManaPasses[prev] = 0;
+            if (actSeat != pubHistLastActiveSeat || turn != pubHistLastTurn) {
+                if (pubHistLastActiveSeat >= 0 && pubHistLastActiveSeat < 4) {
+                    int prev = pubHistLastActiveSeat;
+                    pubPrevTurnSpells[prev] = pubCurTurnSpells[prev];
+                    if (pubLastOpenMana[prev] >= 2 && pubCurTurnSpells[prev] <= 1) {
+                        pubConsecOpenManaPasses[prev] = Math.min(8, pubConsecOpenManaPasses[prev] + 1);
+                    } else {
+                        pubConsecOpenManaPasses[prev] = 0;
+                    }
                 }
                 pubCurTurnSpells[actSeat] = 0;
+                pubTurnsTaken[actSeat]++;
             }
             pubHistLastTurn = turn;
             pubHistLastActiveSeat = actSeat;
 
-            // Count strictly public spells cast by active player this turn
+            // Count strictly public spells cast this turn (both active player and instant-speed off-turn casters)
             if (g.getStack() != null && g.getStack().getSpellsCastThisTurn() != null) {
                 int castByActive = 0;
                 for (SpellAbility castSa : g.getStack().getSpellsCastThisTurn()) {
-                    if (castSa != null && castSa.getActivatingPlayer() == active) {
+                    if (castSa == null) continue;
+                    Player caster = castSa.getActivatingPlayer();
+                    if (caster == active) {
                         castByActive++;
+                    } else if (caster != null) {
+                        int cSeat = reg.indexOf(caster);
+                        if (cSeat >= 0 && cSeat < 4 && turn > pubCastOnOtherTurn[cSeat]) {
+                            pubCastOnOtherTurn[cSeat] = turn;
+                        }
                     }
                 }
                 if (castByActive > pubCurTurnSpells[actSeat]) {
@@ -144,7 +179,7 @@ public final class EdhFeatures {
             }
         }
 
-        // Scan strictly public Stack for hostile targeting between seats
+        // Scan strictly public Stack for hostile targeting & off-turn casts between seats
         if (g.getStack() != null) {
             for (SpellAbilityStackInstance si : g.getStack()) {
                 SpellAbility sa = si != null ? si.getSpellAbility() : null;
@@ -152,6 +187,9 @@ public final class EdhFeatures {
                 Player caster = sa.getActivatingPlayer();
                 int casterSeat = caster != null ? reg.indexOf(caster) : -1;
                 if (casterSeat < 0 || casterSeat >= reg.size()) continue;
+                if (casterSeat != actSeat && sa.isSpell() && turn > pubCastOnOtherTurn[casterSeat]) {
+                    pubCastOnOtherTurn[casterSeat] = turn;
+                }
                 for (int v = 0; v < reg.size(); v++) {
                     if (v == casterSeat) continue;
                     Player vp = reg.get(v);
@@ -233,6 +271,8 @@ public final class EdhFeatures {
         public final int maxOppLife;
         /** Optional V6 live NN 4-seat win probabilities [self, opp1, opp2, opp3] derived strictly from visible state. */
         public double[] nnSeatWinProbs;
+        /** Optional V9 order-invariant remaining-library own-deck profile [V9_DECK_DIM = 56] (NEVER reads library order). */
+        public double[] selfDeck;
 
         public Observation(double[] globalState, double[][] opponents, double[] seatAlive, int maxOppPower, int maxOppLife) {
             this(globalState, opponents, seatAlive, new double[0][0], new int[0], maxOppPower, maxOppLife);
@@ -308,7 +348,10 @@ public final class EdhFeatures {
         double[][] entArr = mergedVecs.toArray(new double[0][]);
         int[] idArr = new int[mergedIds.size()];
         for (int i = 0; i < mergedIds.size(); i++) idArr[i] = mergedIds.get(i);
-        return new Observation(base.globalState, base.opponents, base.seatAlive, entArr, idArr, base.maxOppPower, base.maxOppLife);
+        Observation out = new Observation(base.globalState, base.opponents, base.seatAlive, entArr, idArr, base.maxOppPower, base.maxOppLife);
+        out.nnSeatWinProbs = base.nnSeatWinProbs;
+        out.selfDeck = base.selfDeck;
+        return out;
     }
 
     /** Format-aware starting life (40 for Commander, 20 for Constructed, 25/30 for Brawl, etc.). */
@@ -1233,6 +1276,7 @@ public final class EdhFeatures {
     }
 
     public static int commanderColorMask(Player p) {
+        if (p == null) return 0b11111;
         int mask = 0;
         for (Card cmd : p.getCommanders()) {
             var ci = cmd.getRules() != null ? cmd.getRules().getColorIdentity() : cmd.getColor();
@@ -1244,7 +1288,84 @@ public final class EdhFeatures {
                 if (ci.hasGreen()) mask |= 1 << 4;
             }
         }
+        if (mask != 0) return mask;
+        // Non-Commander formats (Pioneer, Standard, Modern, etc.): infer strictly from PUBLIC zones (zero hidden-hand reads!)
+        mask = inferPublicColorMask(p, null);
         return mask == 0 ? 0b11111 : mask;
+    }
+
+    /** Infer a player's color mask strictly from public battlefield/graveyard/exile/stack (+ legally revealed hand cards if viewer != null). */
+    public static int inferPublicColorMask(Player p, PlayerView viewerView) {
+        if (p == null) return 0;
+        int mask = 0;
+        for (Card c : p.getCardsIn(ZoneType.Battlefield)) {
+            mask |= publicCardColorBits(c);
+        }
+        for (Card c : p.getCardsIn(ZoneType.Graveyard)) {
+            mask |= publicCardColorBits(c);
+        }
+        for (Card c : p.getCardsIn(ZoneType.Exile)) {
+            if (!c.isFaceDown()) mask |= publicCardColorBits(c);
+        }
+        if (p.getGame() != null && p.getGame().getStack() != null) {
+            for (SpellAbilityStackInstance si : p.getGame().getStack()) {
+                if (si != null && si.getActivatingPlayer() == p && si.getSourceCard() != null) {
+                    mask |= publicCardColorBits(si.getSourceCard());
+                }
+            }
+        }
+        if (viewerView != null) {
+            for (Card hc : p.getCardsIn(ZoneType.Hand)) {
+                if (hc != null && hc.getView() != null && hc.getView().canBeShownTo(viewerView)) {
+                    mask |= publicCardColorBits(hc);
+                }
+            }
+        }
+        return mask;
+    }
+
+    private static int publicCardColorBits(Card c) {
+        if (c == null) return 0;
+        int mask = 0;
+        if (c.isLand()) {
+            for (SpellAbility ma : c.getManaAbilities()) {
+                AbilityManaPart mp = ma.getManaPart();
+                if (mp == null) continue;
+                String orig = mp.getOrigProduced();
+                if (orig == null) continue;
+                String up = orig.toUpperCase(Locale.ROOT);
+                if (up.contains("COMBO") || up.contains("ANY")) continue; // Don't inflate all 5 colors from Mana Confluence
+                for (int i = 0; i < 5; i++) {
+                    if (up.contains(WUBRG_CHARS[i])) mask |= (1 << i);
+                }
+            }
+            if (mask == 0) {
+                var ci = c.getRules() != null ? c.getRules().getColorIdentity() : null;
+                if (ci != null) {
+                    if (ci.hasWhite()) mask |= 1 << 0;
+                    if (ci.hasBlue())  mask |= 1 << 1;
+                    if (ci.hasBlack()) mask |= 1 << 2;
+                    if (ci.hasRed())   mask |= 1 << 3;
+                    if (ci.hasGreen()) mask |= 1 << 4;
+                }
+            }
+            return mask;
+        }
+        ColorSet col = c.getColor();
+        if (col != null) {
+            if (col.hasWhite()) mask |= 1 << 0;
+            if (col.hasBlue())  mask |= 1 << 1;
+            if (col.hasBlack()) mask |= 1 << 2;
+            if (col.hasRed())   mask |= 1 << 3;
+            if (col.hasGreen()) mask |= 1 << 4;
+        }
+        ManaCost mc = c.getManaCost();
+        if (mc != null && !mc.isNoCost()) {
+            for (int i = 0; i < 5; i++) {
+                if (mc.getShardCount(WUBRG_SHARDS[i]) > 0) mask |= (1 << i);
+            }
+        }
+        return mask;
     }
 
     public static int cardProducedColorMask(Card card, int cmdColorMask) {
@@ -1630,9 +1751,398 @@ public final class EdhFeatures {
         }
     }
 
-    // ---- V5 Observation, Entity, Action & Cardsformer State-Delta Encoders ----
+    // ---- V5 / V8 / V9 Observation, Own-Deck Profile, Entity, Action & Offline Target Encoders ----
+
+    private static final class DeckCardProfile {
+        final boolean isLand;
+        final boolean isCreature;
+        final boolean isInstantOrSorcery;
+        final boolean isEnchantmentOrAura;
+        final boolean isAura;
+        final boolean isArtifactOrVehicle;
+        final boolean isPlaneswalker;
+        final boolean isPermanent;
+        final int cmc;
+        final int pipMask; // bits 0..4 for W,U,B,R,G
+        final boolean isRamp;
+        final boolean isDrawFilter;
+        final boolean isSpotRemoval;
+        final boolean isBoardWipe;
+        final boolean isCounterspell;
+        final boolean isDiscardDisrupt;
+        final boolean isBurnReach;
+        final boolean isTutorDig;
+        final boolean isGySynergy;
+        final boolean isTopendFinisher;
+        final double[] sem32; // length 32
+
+        DeckCardProfile(PaperCard pc) {
+            CardRules rules = pc != null ? pc.getRules() : null;
+            CardType ct = rules != null ? rules.getType() : null;
+            this.isLand = ct != null && ct.isLand();
+            this.isCreature = ct != null && ct.isCreature();
+            this.isInstantOrSorcery = ct != null && (ct.isInstant() || ct.isSorcery());
+            this.isAura = ct != null && ct.hasSubtype("Aura");
+            this.isEnchantmentOrAura = ct != null && (ct.isEnchantment() || this.isAura);
+            boolean isVehicle = ct != null && ct.hasSubtype("Vehicle");
+            this.isArtifactOrVehicle = ct != null && (ct.isArtifact() || isVehicle);
+            this.isPlaneswalker = ct != null && ct.isPlaneswalker();
+            this.isPermanent = ct != null && ct.isPermanent();
+
+            ManaCost mc = rules != null ? rules.getManaCost() : null;
+            this.cmc = (mc != null && !mc.isNoCost()) ? Math.max(0, mc.getCMC()) : 0;
+            int pm = 0;
+            if (!this.isLand) {
+                if (mc != null && !mc.isNoCost()) {
+                    for (int i = 0; i < 5; i++) {
+                        if (mc.getShardCount(WUBRG_SHARDS[i]) > 0) pm |= (1 << i);
+                    }
+                }
+                ColorSet col = rules != null ? rules.getColor() : null;
+                if (col != null) {
+                    if (col.hasWhite()) pm |= 1 << 0;
+                    if (col.hasBlue())  pm |= 1 << 1;
+                    if (col.hasBlack()) pm |= 1 << 2;
+                    if (col.hasRed())   pm |= 1 << 3;
+                    if (col.hasGreen()) pm |= 1 << 4;
+                }
+            }
+            this.pipMask = pm;
+
+            String oracle = rules != null && rules.getOracleText() != null ? rules.getOracleText() : "";
+            String low = oracle.toLowerCase(Locale.ROOT);
+            this.isRamp = !this.isLand && (low.contains("add {") || low.contains("add one mana") || low.contains("add two mana")
+                || (low.contains("search your library for") && low.contains("land"))
+                || low.contains("treasure token") || low.contains("additional land"));
+            this.isDrawFilter = !this.isLand && (low.contains("draw a card") || low.contains("draw two") || low.contains("draw three")
+                || low.contains("draw cards") || low.contains("scry ") || low.contains("surveil ") || low.contains("connive"));
+            this.isBoardWipe = !this.isLand && (low.contains("destroy all") || low.contains("exile all")
+                || low.contains("all creatures get -") || low.contains("each creature gets -")
+                || (low.contains("deals ") && low.contains("damage to each creature")));
+            this.isSpotRemoval = !this.isLand && !this.isBoardWipe && (low.contains("destroy target") || low.contains("exile target")
+                || (low.contains("deals ") && low.contains("damage to target")) || low.contains("target creature gets -")
+                || low.contains("fights target") || low.contains("return target") && low.contains("to its owner's hand"));
+            this.isCounterspell = !this.isLand && low.contains("counter target");
+            this.isDiscardDisrupt = !this.isLand && (low.contains("discards") || (low.contains("discard") && low.contains("opponent"))
+                || (low.contains("reveals their hand") && low.contains("choose")));
+            this.isBurnReach = !this.isLand && ((low.contains("deals ") && (low.contains("any target") || low.contains("target player")
+                || low.contains("target opponent") || low.contains("each opponent")))
+                || low.contains("each opponent loses") || low.contains("target opponent loses"));
+            this.isTutorDig = !this.isLand && (low.contains("search your library") || low.contains("look at the top"));
+            this.isGySynergy = !this.isLand && (low.contains("from your graveyard") || low.contains("in your graveyard")
+                || low.contains("delve") || low.contains("escape") || low.contains("flashback")
+                || low.contains("mill ") || low.contains("unearth") || low.contains("reanimate"));
+            this.isTopendFinisher = !this.isLand && (this.cmc >= 4 || this.isPlaneswalker);
+
+            if (this.isLand) {
+                this.sem32 = new double[V5_TEXT_EMB_DIM];
+            } else {
+                String name = pc != null ? pc.getName() : "";
+                String typeLine = ct != null ? ct.toString() : "";
+                this.sem32 = OracleTextEncoder.encodeV5(name, typeLine, oracle);
+            }
+        }
+    }
+
+    private static final Map<String, DeckCardProfile> DECK_PROFILE_CACHE = new ConcurrentHashMap<>();
+
+    private static DeckCardProfile profileForPaperCard(PaperCard pc) {
+        if (pc == null) return null;
+        String key = pc.getName();
+        if (key == null || key.isEmpty()) return new DeckCardProfile(pc);
+        return DECK_PROFILE_CACHE.computeIfAbsent(key, k -> new DeckCardProfile(pc));
+    }
+
+    /**
+     * Collect unordered remaining-library multiset strictly as `registeredDeck - visibleZones` (own Hand +
+     * all players' public Battlefield/Graveyard/Exile/Stack/Command).
+     * NEVER accesses `ZoneType.Library`! Zero library-order leakage guaranteed.
+     */
+    private static Map<PaperCard, Integer> computeUnorderedRemainingDeck(Player p, Game g) {
+        Map<PaperCard, Integer> rem = new LinkedHashMap<>();
+        if (p == null || g == null) return rem;
+        var regP = p.getRegisteredPlayer();
+        if (regP == null || regP.getDeck() == null || regP.getDeck().getMain() == null) return rem;
+        CardPool main = regP.getDeck().getMain();
+        Map<String, PaperCard> nameToPc = new HashMap<>();
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (Map.Entry<PaperCard, Integer> entry : main) {
+            PaperCard pc = entry.getKey();
+            int cnt = entry.getValue() != null ? entry.getValue() : 0;
+            if (pc == null || cnt <= 0) continue;
+            nameToPc.putIfAbsent(pc.getName(), pc);
+            counts.merge(pc.getName(), cnt, Integer::sum);
+        }
+        if (counts.isEmpty()) return rem;
+
+        // Subtract cards owned by `p` in visible non-library zones (own hand + public zones across table)
+        for (Card c : p.getCardsIn(ZoneType.Hand)) {
+            if (!c.isToken() && c.getOwner() == p) decrementCount(counts, c.getName());
+        }
+        for (Player pl : g.getPlayers()) {
+            if (pl == null) continue;
+            for (Card c : pl.getCardsIn(ZoneType.Battlefield)) {
+                if (!c.isToken() && c.getOwner() == p) decrementCount(counts, c.getName());
+            }
+            for (Card c : pl.getCardsIn(ZoneType.Graveyard)) {
+                if (!c.isToken() && c.getOwner() == p) decrementCount(counts, c.getName());
+            }
+            for (Card c : pl.getCardsIn(ZoneType.Exile)) {
+                if (!c.isToken() && c.getOwner() == p) decrementCount(counts, c.getName());
+            }
+            for (Card c : pl.getCardsIn(ZoneType.Command)) {
+                if (!c.isToken() && c.getOwner() == p) decrementCount(counts, c.getName());
+            }
+        }
+        if (g.getStack() != null) {
+            for (SpellAbilityStackInstance si : g.getStack()) {
+                Card sc = si != null ? si.getSourceCard() : null;
+                if (sc != null && !sc.isToken() && sc.getOwner() == p) {
+                    decrementCount(counts, sc.getName());
+                }
+            }
+        }
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            if (e.getValue() > 0) {
+                PaperCard pc = nameToPc.get(e.getKey());
+                if (pc != null) rem.put(pc, e.getValue());
+            }
+        }
+        return rem;
+    }
+
+    private static void decrementCount(Map<String, Integer> counts, String name) {
+        if (name == null) return;
+        Integer cur = counts.get(name);
+        if (cur != null && cur > 0) {
+            counts.put(name, cur - 1);
+        }
+    }
+
+    /**
+     * V9 Order-Invariant Remaining-Library Profile (`[SELF_DECK]` 56d: 24d structural densities + 32d semantic centroid).
+     * Computed strictly from `registeredDeck - visibleZones`; NEVER reads `ZoneType.Library` order!
+     */
+    public static double[] encodeOwnDeckProfile(Player p, Game g) {
+        double[] out = new double[V9_DECK_DIM];
+        if (p == null || g == null) return out;
+        var regP = p.getRegisteredPlayer();
+        int initSize = (regP != null && regP.getDeck() != null && regP.getDeck().getMain() != null)
+            ? Math.max(1, regP.getDeck().getMain().countAll())
+            : 60;
+        Map<PaperCard, Integer> rem = computeUnorderedRemainingDeck(p, g);
+        if (rem.isEmpty()) return out;
+
+        int total = 0, lands = 0, nonlands = 0;
+        int[] colorCnt = new int[5];
+        double cmcSum = 0.0;
+        int lowCmc = 0, creatures = 0, instSorc = 0, enchAura = 0, artVeh = 0, pws = 0;
+        int ramp = 0, draw = 0, spotRem = 0, wipe = 0, counter = 0, discard = 0, burn = 0, tutorDig = 0, gySyn = 0, topend = 0;
+        double[] semSum = new double[V9_DECK_SEM_DIM];
+
+        for (Map.Entry<PaperCard, Integer> e : rem.entrySet()) {
+            int cnt = e.getValue();
+            if (cnt <= 0) continue;
+            DeckCardProfile prof = profileForPaperCard(e.getKey());
+            if (prof == null) continue;
+            total += cnt;
+            if (prof.isLand) {
+                lands += cnt;
+                continue;
+            }
+            nonlands += cnt;
+            for (int c = 0; c < 5; c++) {
+                if ((prof.pipMask & (1 << c)) != 0) colorCnt[c] += cnt;
+            }
+            cmcSum += prof.cmc * cnt;
+            if (prof.cmc <= 2) lowCmc += cnt;
+            if (prof.isCreature) creatures += cnt;
+            if (prof.isInstantOrSorcery) instSorc += cnt;
+            if (prof.isEnchantmentOrAura) enchAura += cnt;
+            if (prof.isArtifactOrVehicle) artVeh += cnt;
+            if (prof.isPlaneswalker) pws += cnt;
+            if (prof.isRamp) ramp += cnt;
+            if (prof.isDrawFilter) draw += cnt;
+            if (prof.isSpotRemoval) spotRem += cnt;
+            if (prof.isBoardWipe) wipe += cnt;
+            if (prof.isCounterspell) counter += cnt;
+            if (prof.isDiscardDisrupt) discard += cnt;
+            if (prof.isBurnReach) burn += cnt;
+            if (prof.isTutorDig) tutorDig += cnt;
+            if (prof.isGySynergy) gySyn += cnt;
+            if (prof.isTopendFinisher) topend += cnt;
+            for (int k = 0; k < V9_DECK_SEM_DIM; k++) {
+                semSum[k] += prof.sem32[k] * cnt;
+            }
+        }
+
+        double denomAll = Math.max(1, total);
+        double denomNl = Math.max(1, nonlands);
+        out[0] = Math.min(1.0, total / (double) initSize);
+        out[1] = lands / denomAll;
+        for (int c = 0; c < 5; c++) out[2 + c] = colorCnt[c] / denomNl;
+        out[7] = Math.min(1.0, (cmcSum / denomNl) / 6.0);
+        out[8] = lowCmc / denomNl;
+        out[9] = creatures / denomAll;
+        out[10] = instSorc / denomAll;
+        out[11] = enchAura / denomAll;
+        out[12] = artVeh / denomAll;
+        out[13] = pws / denomAll;
+        out[14] = ramp / denomNl;
+        out[15] = draw / denomNl;
+        out[16] = spotRem / denomNl;
+        out[17] = wipe / denomNl;
+        out[18] = counter / denomNl;
+        out[19] = discard / denomNl;
+        out[20] = burn / denomNl;
+        out[21] = tutorDig / denomNl;
+        out[22] = gySyn / denomNl;
+        out[23] = topend / denomNl;
+
+        // L2-normalized semantic centroid over remaining nonland cards
+        double normSq = 0.0;
+        for (int k = 0; k < V9_DECK_SEM_DIM; k++) normSq += semSum[k] * semSum[k];
+        if (normSq > 1e-12) {
+            double inv = 1.0 / Math.sqrt(normSq);
+            for (int k = 0; k < V9_DECK_SEM_DIM; k++) out[V9_DECK_STRUCT_DIM + k] = semSum[k] * inv;
+        }
+        return out;
+    }
+
+    /**
+     * V9 Action[56] (`deck_synergy_hit_density`): exact unordered remaining-deck hit ratio for dig/tutor/CoCo/Storm/Light-Paws spells.
+     * Strictly uses `computeUnorderedRemainingDeck` (NEVER reads `ZoneType.Library` order!).
+     */
+    public static double computeDeckSynergyHitDensity(Player p, SpellAbility sa) {
+        if (p == null || sa == null || sa.getHostCard() == null || p.getGame() == null) return 0.0;
+        Card host = sa.getHostCard();
+        String name = host.getName() != null ? host.getName().toLowerCase(Locale.ROOT) : "";
+        String oracle = host.getOracleText() != null ? host.getOracleText().toLowerCase(Locale.ROOT) : "";
+        boolean isCoCo = name.contains("collected company") || (oracle.contains("look at the top six") && oracle.contains("creature") && oracle.contains("mana value 3"));
+        boolean isStormFest = name.contains("storm the festival") || (oracle.contains("look at the top five") && oracle.contains("permanent") && oracle.contains("mana value 5"));
+        boolean isKnightEos = name.contains("knight-errant of eos") || (oracle.contains("look at the top six") && oracle.contains("creature cards with mana value"));
+        boolean isLightPaws = name.contains("light-paws") || (oracle.contains("search your library for an aura"));
+        boolean isCreatureDig = isCoCo || isKnightEos || name.contains("eldritch evolution") || name.contains("grisly salvage") || name.contains("kayla's reconstruction");
+        boolean isDigOrTutor = isStormFest || isLightPaws || isCreatureDig
+            || oracle.contains("look at the top") || oracle.contains("search your library");
+        if (!isDigOrTutor) return 0.0;
+
+        Map<PaperCard, Integer> rem = computeUnorderedRemainingDeck(p, p.getGame());
+        if (rem.isEmpty()) return 0.0;
+        int total = 0, hits = 0;
+        for (Map.Entry<PaperCard, Integer> e : rem.entrySet()) {
+            int cnt = e.getValue();
+            if (cnt <= 0) continue;
+            DeckCardProfile prof = profileForPaperCard(e.getKey());
+            if (prof == null) continue;
+            total += cnt;
+            if (isCoCo) {
+                if (prof.isCreature && prof.cmc <= 3) hits += cnt;
+            } else if (isStormFest) {
+                if (prof.isPermanent && !prof.isLand && prof.cmc <= 5) hits += cnt;
+            } else if (isLightPaws) {
+                if (prof.isAura) hits += cnt;
+            } else if (isCreatureDig) {
+                if (prof.isCreature) hits += cnt;
+            } else {
+                if (!prof.isLand) hits += cnt;
+            }
+        }
+        return total > 0 ? Math.min(1.0, (double) hits / total) : 0.0;
+    }
+
+    /** V9 Entity[81] (`ent_is_sac_or_death_value`): true if token, has death/leaves trigger, or controller has free sac outlet. */
+    public static boolean isSacOrDeathValueCard(Card c, Player owner) {
+        if (c == null) return false;
+        if (c.isToken()) return true;
+        String name = c.getName() != null ? c.getName().toLowerCase(Locale.ROOT) : "";
+        if (name.contains("cauldron familiar") || name.contains("unlucky witness") || name.contains("stitcher's supplier")
+            || name.contains("mosswood dreadknight") || name.contains("voldaren epicure")) {
+            return true;
+        }
+        for (Trigger tr : c.getTriggers()) {
+            String mode = tr.getMode() != null ? tr.getMode().name() : "";
+            String dest = tr.getParam("Destination");
+            String orig = tr.getParam("Origin");
+            if (("ChangesZone".equals(mode) || "ChangesZoneAll".equals(mode))
+                && "Battlefield".equals(orig) && ("Graveyard".equals(dest) || dest == null)) {
+                return true;
+            }
+            if ("Sacrificed".equals(mode)) return true;
+        }
+        if (owner != null && c.isCreature() && c.isInZone(ZoneType.Battlefield)) {
+            for (Card bf : owner.getCardsIn(ZoneType.Battlefield)) {
+                if (bf == null || bf.isTapped()) continue;
+                String bn = bf.getName() != null ? bf.getName().toLowerCase(Locale.ROOT) : "";
+                if (bn.contains("witch's oven") || bn.contains("woe strider") || bn.contains("ashnod's altar")
+                    || bn.contains("phyrexian altar") || bn.contains("viscera seer") || bn.contains("deadly dispute")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** V9 Global[48]: does `p`'s own graveyard contain a high-value recursion/reanimate payoff? */
+    public static boolean hasGraveyardReanimatePayoff(Player p) {
+        if (p == null) return false;
+        for (Card gc : p.getCardsIn(ZoneType.Graveyard)) {
+            if (gc == null || gc.isLand()) continue;
+            String n = gc.getName() != null ? gc.getName().toLowerCase(Locale.ROOT) : "";
+            if (n.contains("arclight phoenix") || n.contains("parhelion ii") || n.contains("esika's chariot")
+                || n.contains("cauldron familiar") || n.contains("skysovereign") || n.contains("kroxa")) {
+                return true;
+            }
+            if ((gc.isCreature() || (gc.getType() != null && gc.getType().hasSubtype("Vehicle"))) && gc.getCMC() >= 5) {
+                return true;
+            }
+            String o = gc.getOracleText();
+            if (o != null) {
+                String low = o.toLowerCase(Locale.ROOT);
+                if (low.contains("from your graveyard to the battlefield") || low.contains("escape—") || low.contains("unearth ")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * V9 Action[57] (`preserves_hold_up_mana`):
+     * +1.0 if casting `sa` on own turn still leaves enough untapped mana to cast the cheapest instant/counter in own hand;
+     * -1.0 if casting `sa` taps below that hold-up threshold while holding an instant response;
+     *  0.0 if on opponent's turn, not a mana-spending play, or holding no instant/flash response.
+     */
+    public static double computePreservesHoldUpMana(Player p, SpellAbility sa) {
+        if (p == null || sa == null || p.getGame() == null) return 0.0;
+        if (!p.getGame().getPhaseHandler().isPlayerTurn(p)) return 0.0;
+        if (sa.isLandAbility()) return 0.0;
+        Card host = sa.getHostCard();
+        int minHoldCmc = 99;
+        for (Card hc : p.getCardsIn(ZoneType.Hand)) {
+            if (hc == null || hc == host || hc.isLand()) continue;
+            if (isInstantCounterspell(hc) || isCardInstantRemoval(hc) || isCardCombatTrickOrFlash(hc)) {
+                int cmc = Math.max(0, hc.getCMC());
+                if (cmc < minHoldCmc) minHoldCmc = cmc;
+            }
+        }
+        if (minHoldCmc >= 99) return 0.0;
+        int avail = trueAvailableMana(p);
+        int spend = 0;
+        if (sa.getPayCosts() != null && sa.getPayCosts().hasManaCost() && sa.getPayCosts().getTotalMana() != null) {
+            spend = Math.max(0, sa.getPayCosts().getTotalMana().getCMC());
+        } else if (sa.isSpell() && host != null) {
+            spend = Math.max(0, host.getCMC());
+        }
+        if (spend <= 0) return 0.0;
+        int remaining = avail - spend;
+        return remaining >= minHoldCmc ? 1.0 : -1.0;
+    }
 
     public static Observation encodeObservationForNet(AlphaZeroNet net, Player p, double surfaceCode, V5ArContext arCtx) {
+        if (net != null && net.isV9()) {
+            return encodeObservationV9(p, surfaceCode, arCtx);
+        }
         if (net != null && net.isV5()) {
             int oppDim = net.oppDim() >= V8_OPP_DIM ? V8_OPP_DIM : V5_OPP_DIM;
             return encodeObservationV5(p, surfaceCode, arCtx, oppDim);
@@ -1650,9 +2160,23 @@ public final class EdhFeatures {
         return encodeObservationV5(p, surfaceCode, arCtx, V8_OPP_DIM);
     }
 
+    /** Full V9 strictly player-visible observation: 52 global + 3x30 opps + 56d [SELF_DECK] + Top-64x82 entities (incl. revealed opp hand). */
+    public static Observation encodeObservationV9(Player p, double surfaceCode, V5ArContext arCtx) {
+        return encodeObservationV5Impl(p, surfaceCode, arCtx, V9_GLOBAL_DIM, V9_OPP_DIM, V9_ENTITY_DIM, true);
+    }
+
     /** Full V5/V8 strictly player-visible observation with configurable opponent slot dim (20 or 26). Zero hidden-info reads. */
     public static Observation encodeObservationV5(Player p, double surfaceCode, V5ArContext arCtx, int oppDim) {
+        if (oppDim >= V9_OPP_DIM) {
+            return encodeObservationV9(p, surfaceCode, arCtx);
+        }
         int effOppDim = oppDim >= V8_OPP_DIM ? V8_OPP_DIM : V5_OPP_DIM;
+        return encodeObservationV5Impl(p, surfaceCode, arCtx, V5_GLOBAL_DIM, effOppDim, V5_ENTITY_DIM, false);
+    }
+
+    private static Observation encodeObservationV5Impl(
+        Player p, double surfaceCode, V5ArContext arCtx, int gDim, int effOppDim, int entDim, boolean includeSelfDeck
+    ) {
         V5ArContext ctx = arCtx != null ? arCtx : V5ArContext.EMPTY;
         Game g = p.getGame();
         if (effOppDim >= V8_OPP_DIM) {
@@ -1660,8 +2184,8 @@ public final class EdhFeatures {
         }
         Observation base = encodeObservation(p, surfaceCode, false);
 
-        double[] g5 = new double[V5_GLOBAL_DIM];
-        System.arraycopy(base.globalState, 0, g5, 0, Math.min(GLOBAL_DIM, base.globalState.length));
+        double[] gOut = new double[gDim];
+        System.arraycopy(base.globalState, 0, gOut, 0, Math.min(GLOBAL_DIM, base.globalState.length));
 
         // 28..31: Dungeon & Initiative public state
         int completedDungeons = p.getCompletedDungeons() != null ? p.getCompletedDungeons().size() : 0;
@@ -1675,18 +2199,27 @@ public final class EdhFeatures {
                 approachCastBefore = true;
             }
         }
-        g5[28] = Math.min(completedDungeons, 4) / 4.0;
-        g5[29] = inLastRoom ? 1.0 : 0.0;
-        g5[30] = Math.min(p.getVenturedThisTurn(), 4) / 4.0;
-        g5[31] = p.hasInitiative() ? 1.0 : 0.0;
+        gOut[28] = Math.min(completedDungeons, 4) / 4.0;
+        gOut[29] = inLastRoom ? 1.0 : 0.0;
+        gOut[30] = Math.min(p.getVenturedThisTurn(), 4) / 4.0;
+        gOut[31] = p.hasInitiative() ? 1.0 : 0.0;
 
         // 32..35: Monarch / Poison / Storm / Approach
-        g5[32] = p.isMonarch() ? 1.0 : 0.0;
-        g5[33] = Math.min(p.getPoisonCounters(), 10) / 10.0;
-        int turnSpells = g.getStack() != null && g.getStack().getSpellsCastThisTurn() != null
-            ? g.getStack().getSpellsCastThisTurn().size() : 0;
-        g5[34] = Math.min(turnSpells, 10) / 10.0;
-        g5[35] = approachCastBefore ? 1.0 : 0.0;
+        gOut[32] = p.isMonarch() ? 1.0 : 0.0;
+        gOut[33] = Math.min(p.getPoisonCounters(), 10) / 10.0;
+        int turnSpells = 0;
+        int ownInstSorcCastThisTurn = 0;
+        if (g.getStack() != null && g.getStack().getSpellsCastThisTurn() != null) {
+            turnSpells = g.getStack().getSpellsCastThisTurn().size();
+            for (SpellAbility castSa : g.getStack().getSpellsCastThisTurn()) {
+                if (castSa != null && castSa.getActivatingPlayer() == p
+                    && castSa.getHostCard() != null && castSa.getHostCard().isInstantOrSorcery()) {
+                    ownInstSorcCastThisTurn++;
+                }
+            }
+        }
+        gOut[34] = Math.min(turnSpells, 10) / 10.0;
+        gOut[35] = approachCastBefore ? 1.0 : 0.0;
 
         // 36..39: True mana / Floating mana / Free counter / Unlocked Room doors
         int trueAvail = trueAvailableMana(p);
@@ -1697,23 +2230,57 @@ public final class EdhFeatures {
                 unlockedRooms += c.getUnlockedRooms().size();
             }
         }
-        g5[36] = Math.min(trueAvail, 20) / 10.0;
-        g5[37] = Math.min(floating, 12) / 6.0;
-        g5[38] = hasFreeCounterReady(p) ? 1.0 : 0.0;
-        g5[39] = Math.min(unlockedRooms, 6) / 6.0;
+        gOut[36] = Math.min(trueAvail, 20) / 10.0;
+        gOut[37] = Math.min(floating, 12) / 6.0;
+        gOut[38] = hasFreeCounterReady(p) ? 1.0 : 0.0;
+        gOut[39] = Math.min(unlockedRooms, 6) / 6.0;
 
         // 40..43: Known top-of-library count & Autoregressive pointer context
-        g5[40] = Math.min(ctx.knownTopCards.size(), 4) / 4.0;
-        g5[41] = Math.min(ctx.arStep, 8) / 8.0;
-        g5[42] = Math.min(ctx.remainingSlots, 6) / 6.0;
-        g5[43] = Math.min(ctx.budgetRemaining, 10.0) / 10.0;
+        gOut[40] = Math.min(ctx.knownTopCards.size(), 4) / 4.0;
+        gOut[41] = Math.min(ctx.arStep, 8) / 8.0;
+        gOut[42] = Math.min(ctx.remainingSlots, 6) / 6.0;
+        gOut[43] = Math.min(ctx.budgetRemaining, 10.0) / 10.0;
 
-        // 3x20 (V5) or 3x26 (V8) Opponents (copy V4 0..15 + V5 16..19 + V8 20..25 pure-public clues)
-        double[][] opps5 = new double[OPP_SLOTS][effOppDim];
         List<Player> reg = g.getRegisteredPlayers();
         int mySeat = reg.indexOf(p);
         int nPlayers = reg.size();
         int turn = g.getPhaseHandler().getTurn();
+
+        // 44..51: V9 global self-context extensions (100% player-visible!)
+        if (gDim >= V9_GLOBAL_DIM) {
+            gOut[44] = (g.getStartingPlayer() == p) ? 1.0 : 0.0;
+            int myMull = p.getStats() != null ? Math.max(0, p.getStats().getMulliganCount()) : 0;
+            gOut[45] = Math.min(myMull, 4) / 4.0;
+            gOut[46] = Math.min(ownInstSorcCastThisTurn, 4) / 4.0;
+            int gyTotal = 0, gyCreatVeh = 0;
+            for (Card gc : p.getCardsIn(ZoneType.Graveyard)) {
+                gyTotal++;
+                if (gc.isCreature() || (gc.getType() != null && gc.getType().hasSubtype("Vehicle"))) {
+                    gyCreatVeh++;
+                }
+            }
+            gOut[47] = gyTotal > 0 ? ((double) gyCreatVeh / gyTotal) : 0.0;
+            gOut[48] = hasGraveyardReanimatePayoff(p) ? 1.0 : 0.0;
+            int myTurns = (mySeat >= 0 && mySeat < 4 && pubTurnsTaken[mySeat] > 0)
+                ? pubTurnsTaken[mySeat]
+                : Math.max(1, (turn + Math.max(1, nPlayers) - 1) / Math.max(1, nPlayers));
+            int myLands = p.getLandsInPlay().size();
+            gOut[49] = (myTurns >= 2 && myLands < myTurns && p.getLandsPlayedThisTurn() == 0) ? 1.0 : 0.0;
+
+            int oppUntappedPower = 0;
+            for (Player opp : p.getOpponents()) {
+                if (opp == null || opp.hasLost() || !opp.isInGame()) continue;
+                for (Card oc : opp.getCreaturesInPlay()) {
+                    if (!oc.isTapped()) oppUntappedPower += Math.max(0, oc.getNetPower());
+                }
+            }
+            int ownLife = Math.max(1, p.getLife());
+            gOut[50] = Math.max(-1.0, Math.min(1.0, (p.getLife() - oppUntappedPower) / (double) ownLife));
+            gOut[51] = Math.max(0.0, Math.min(1.0, (nPlayers - 2) / 2.0));
+        }
+
+        // 3x20 (V5), 3x26 (V8), or 3x30 (V9) Opponents (all strictly public!)
+        double[][] oppsOut = new double[OPP_SLOTS][effOppDim];
         Player[] orderedOpps = new Player[OPP_SLOTS];
         int[] orderedOppSeats = new int[OPP_SLOTS];
         Arrays.fill(orderedOppSeats, -1);
@@ -1735,14 +2302,14 @@ public final class EdhFeatures {
             }
         }
         for (int slot = 0; slot < OPP_SLOTS; slot++) {
-            System.arraycopy(base.opponents[slot], 0, opps5[slot], 0, OPP_DIM);
+            System.arraycopy(base.opponents[slot], 0, oppsOut[slot], 0, OPP_DIM);
             Player opp = orderedOpps[slot];
             if (opp != null && !opp.hasLost() && opp.isInGame()) {
-                opps5[slot][16] = opp.hasInitiative() ? 1.0 : 0.0;
-                opps5[slot][17] = opp.isMonarch() ? 1.0 : 0.0;
-                opps5[slot][18] = Math.min(opp.getPoisonCounters(), 10) / 10.0;
+                oppsOut[slot][16] = opp.hasInitiative() ? 1.0 : 0.0;
+                oppsOut[slot][17] = opp.isMonarch() ? 1.0 : 0.0;
+                oppsOut[slot][18] = Math.min(opp.getPoisonCounters(), 10) / 10.0;
                 int oppD = opp.getCompletedDungeons() != null ? opp.getCompletedDungeons().size() : 0;
-                opps5[slot][19] = Math.min(oppD, 4) / 4.0;
+                oppsOut[slot][19] = Math.min(oppD, 4) / 4.0;
                 if (effOppDim >= V8_OPP_DIM) {
                     int oppAbs = orderedOppSeats[slot];
                     int cmdMask = commanderColorMask(opp);
@@ -1762,25 +2329,44 @@ public final class EdhFeatures {
                         gyTotal++;
                         if (gc.isInstantOrSorcery()) gyInstSorc++;
                     }
-                    opps5[slot][20] = (oppAbs >= 0 && oppAbs < 4) ? Math.min(pubConsecOpenManaPasses[oppAbs], 4) / 4.0 : 0.0;
-                    opps5[slot][21] = Math.min(openBlue, 6) / 6.0;
-                    opps5[slot][22] = Math.min(openBW, 6) / 6.0;
-                    opps5[slot][23] = (oppAbs >= 0 && oppAbs < 4) ? Math.min(pubPrevTurnSpells[oppAbs], 6) / 6.0 : 0.0;
-                    opps5[slot][24] = gyTotal > 0 ? ((double) gyInstSorc / gyTotal) : 0.0;
-                    opps5[slot][25] = (oppAbs >= 0 && oppAbs < 4 && mySeat >= 0 && mySeat < 4
+                    oppsOut[slot][20] = (oppAbs >= 0 && oppAbs < 4) ? Math.min(pubConsecOpenManaPasses[oppAbs], 4) / 4.0 : 0.0;
+                    oppsOut[slot][21] = Math.min(openBlue, 6) / 6.0;
+                    oppsOut[slot][22] = Math.min(openBW, 6) / 6.0;
+                    oppsOut[slot][23] = (oppAbs >= 0 && oppAbs < 4) ? Math.min(pubPrevTurnSpells[oppAbs], 6) / 6.0 : 0.0;
+                    oppsOut[slot][24] = gyTotal > 0 ? ((double) gyInstSorc / gyTotal) : 0.0;
+                    oppsOut[slot][25] = (oppAbs >= 0 && oppAbs < 4 && mySeat >= 0 && mySeat < 4
                         && pubTargetedTurn[oppAbs][mySeat] >= 0
                         && (turn - pubTargetedTurn[oppAbs][mySeat]) <= 2) ? 1.0 : 0.0;
+
+                    if (effOppDim >= V9_OPP_DIM) {
+                        int oppTurns = (oppAbs >= 0 && oppAbs < 4 && pubTurnsTaken[oppAbs] > 0)
+                            ? pubTurnsTaken[oppAbs]
+                            : Math.max(0, turn / Math.max(1, nPlayers));
+                        int oppLands = opp.getLandsInPlay().size();
+                        oppsOut[slot][26] = (oppTurns >= 2 && oppLands < oppTurns) ? 1.0 : 0.0;
+                        oppsOut[slot][27] = Math.min(Math.max(0, opp.getNumDrawnThisTurn()), 4) / 4.0;
+                        oppsOut[slot][28] = (oppAbs >= 0 && oppAbs < 4 && pubCastOnOtherTurn[oppAbs] >= 0
+                            && (turn - pubCastOnOtherTurn[oppAbs]) <= 2) ? 1.0 : 0.0;
+                        int oppMull = opp.getStats() != null ? Math.max(0, opp.getStats().getMulliganCount()) : 0;
+                        oppsOut[slot][29] = Math.min(oppMull, 4) / 4.0;
+                    }
                 }
             }
         }
 
-        EntityPool pool5 = extractVisibleEntitiesV5(p, g, ctx);
-        return new Observation(g5, opps5, base.seatAlive, pool5.vectors, pool5.cardIds, base.maxOppPower, base.maxOppLife);
+        EntityPool pool5 = extractVisibleEntitiesV5(p, g, ctx, entDim);
+        Observation obs = new Observation(gOut, oppsOut, base.seatAlive, pool5.vectors, pool5.cardIds, base.maxOppPower, base.maxOppLife);
+        if (includeSelfDeck) {
+            obs.selfDeck = encodeOwnDeckProfile(p, g);
+        }
+        return obs;
     }
 
-    private static EntityPool extractVisibleEntitiesV5(Player self, Game g, V5ArContext ctx) {
+    private static EntityPool extractVisibleEntitiesV5(Player self, Game g, V5ArContext ctx, int entDim) {
         Combat combat = g.getPhaseHandler().getCombat();
         Map<Integer, ScoredCard> bestByCardId = new LinkedHashMap<>();
+        PlayerView viewerView = self.getView();
+        boolean includeRevealedOppHand = entDim >= V9_ENTITY_DIM;
 
         // 1. Public Stack spells/abilities
         for (SpellAbilityStackInstance si : g.getStack()) {
@@ -1790,7 +2376,7 @@ public final class EdhFeatures {
             }
         }
 
-        // 2. All alive players' public zones (Battlefield incl. Battles/Rooms/utility lands, Command, Graveyard)
+        // 2. All alive players' public zones (Battlefield, Command, Graveyard) + V9 legally revealed opp hand cards
         for (Player pl : g.getPlayers()) {
             if (pl == null || pl.hasLost() || !pl.isInGame()) continue;
             for (Card cmd : pl.getCommanders()) {
@@ -1804,7 +2390,7 @@ public final class EdhFeatures {
             }
             for (Card c : pl.getCardsIn(ZoneType.Battlefield)) {
                 boolean isBasicLand = c.isLand() && c.isBasicLand() && !c.isCreature();
-                if (isBasicLand) continue; // Keep non-basic utility lands (Nykthos, Cradle, Otawara, Emergence Zone) in V5 64-slot pool!
+                if (isBasicLand) continue;
                 boolean inCombat = combat != null && (combat.isAttacking(c) || combat.isBlocking(c));
                 int prio = inCombat ? 840 : (c.isLand() ? 220 : 520);
                 if (c.isCommander()) prio += 400;
@@ -1826,9 +2412,17 @@ public final class EdhFeatures {
                 if (ctx.selectedCardIds.contains(gc.getId())) prio += 300;
                 addCandidate(bestByCardId, gc, ZONE_GRAVEYARD, prio);
             }
+            // V9: Legally revealed opponent hand cards ONLY (strictly gated by Forge's canBeShownTo(viewerView)!)
+            if (includeRevealedOppHand && pl != self && viewerView != null) {
+                for (Card ohc : pl.getCardsIn(ZoneType.Hand)) {
+                    if (ohc == null || ohc.getView() == null || !ohc.getView().canBeShownTo(viewerView)) continue;
+                    int prio = 460 + Math.min(10, ohc.getCMC()) * 8 + (ohc.isLand() ? -120 : 20);
+                    addCandidate(bestByCardId, ohc, ZONE_OPP_REVEALED_HAND, prio);
+                }
+            }
         }
 
-        // 3. OWN hand cards ONLY (incl. non-basic MDFC/Channel lands; zero opponent hidden-hand leakage!)
+        // 3. OWN hand cards ONLY (incl. non-basic MDFC/Channel lands; zero unrevealed opponent hand leakage!)
         for (Card hc : self.getCardsIn(ZoneType.Hand)) {
             if (hc.isBasicLand()) continue;
             int prio = (hc.isLand() ? 260 : 380) + Math.min(10, hc.getCMC()) * 8
@@ -1850,12 +2444,12 @@ public final class EdhFeatures {
             return cmp != 0 ? cmp : Integer.compare(a.card.getId(), b.card.getId());
         });
         int count = Math.min(V5_MAX_ENTITIES, ranked.size());
-        double[][] vectors = new double[count][V5_ENTITY_DIM];
+        double[][] vectors = new double[count][entDim];
         int[] ids = new int[count];
         for (int i = 0; i < count; i++) {
             ScoredCard sc = ranked.get(i);
             boolean sel = ctx.selectedCardIds.contains(sc.card.getId());
-            vectors[i] = encodeCardEntityV5(self, sc.card, sc.zoneCode, combat, sel);
+            vectors[i] = encodeCardEntityV5(self, sc.card, sc.zoneCode, combat, sel, entDim);
             ids[i] = sc.card.getId();
         }
         return new EntityPool(vectors, ids);
@@ -1863,11 +2457,18 @@ public final class EdhFeatures {
 
     /** Encode any visible Card into the 80-dim V5 entity vector (24 core + 24 AST + 32 Hybrid Text). */
     public static double[] encodeCardEntityV5(Player perspective, Card c, int zoneCode, Combat combat, boolean selectedInAr) {
-        double[] e = new double[V5_ENTITY_DIM];
+        return encodeCardEntityV5(perspective, c, zoneCode, combat, selectedInAr, V5_ENTITY_DIM);
+    }
+
+    /** Encode any visible Card into the 80-dim (V5/V8) or 82-dim (V9) entity vector. */
+    public static double[] encodeCardEntityV5(Player perspective, Card c, int zoneCode, Combat combat, boolean selectedInAr, int entDim) {
+        int dim = entDim >= V9_ENTITY_DIM ? V9_ENTITY_DIM : V5_ENTITY_DIM;
+        double[] e = new double[dim];
         if (c == null) return e;
 
         // 0..19: exact same core layout as V4
-        int ownerSeat = relSeat(perspective, c.getController() != null ? c.getController() : c.getOwner());
+        Player cardOwner = c.getController() != null ? c.getController() : c.getOwner();
+        int ownerSeat = relSeat(perspective, cardOwner);
         if (ownerSeat >= 0 && ownerSeat < 4) e[ownerSeat] = 1.0;
         if (zoneCode == ZONE_BATTLEFIELD) e[4] = 1.0;
         else if (zoneCode == ZONE_OWN_HAND) e[5] = 1.0;
@@ -1921,12 +2522,23 @@ public final class EdhFeatures {
         String typeLine = c.getType() != null ? c.getType().toString() : "";
         double[] textEmb = OracleTextEncoder.encodeV5(c.getName(), typeLine, c.getOracleText());
         System.arraycopy(textEmb, 0, e, 48, V5_TEXT_EMB_DIM);
+
+        // 80..81: V9 revealed opponent hand & sac/death-value flags
+        if (dim >= V9_ENTITY_DIM) {
+            e[80] = zoneCode == ZONE_OPP_REVEALED_HAND ? 1.0 : 0.0;
+            e[81] = isSacOrDeathValueCard(c, cardOwner) ? 1.0 : 0.0;
+        }
         return e;
     }
 
-    /** Encode a modal Charm/Spree sub-ability into the 80-dim V5 entity space. */
+    /** Encode a modal Charm/Spree sub-ability into the 80-dim (V5) or 82-dim (V9) entity space. */
     public static double[] encodeModeEntityV5(Player perspective, SpellAbility parentSa, SpellAbility modeSa, boolean selectedInAr) {
-        double[] e = new double[V5_ENTITY_DIM];
+        return encodeModeEntityV5(perspective, parentSa, modeSa, selectedInAr, V5_ENTITY_DIM);
+    }
+
+    public static double[] encodeModeEntityV5(Player perspective, SpellAbility parentSa, SpellAbility modeSa, boolean selectedInAr, int entDim) {
+        int dim = entDim >= V9_ENTITY_DIM ? V9_ENTITY_DIM : V5_ENTITY_DIM;
+        double[] e = new double[dim];
         e[0] = 1.0;
         e[6] = 1.0;
         e[22] = selectedInAr ? 1.0 : 0.0;
@@ -1988,7 +2600,7 @@ public final class EdhFeatures {
         }
     }
 
-    /** Populate V5 56-dim priority action vector (0..43 aligned with V4 + real actual mana in f[5] + 44..55 V5 channels). */
+    /** Populate V5 (56d) or V9 (62d) priority action vector (0..43 V4 + 44..55 V5 + 56..61 V9). */
     public static void fillPriorityFeaturesV5(
         Player p, SpellAbility sa, GameObject target, Card sacCard, int xValue,
         boolean isMultiTarget, boolean isMultiMode, Observation obs, double[] f
@@ -2044,9 +2656,19 @@ public final class EdhFeatures {
         f[53] = exHand;
         f[54] = discOrGy;
         f[55] = payLife;
+
+        // V9 action channels (56..61)
+        if (f.length >= V9_ACTION_DIM) {
+            f[56] = computeDeckSynergyHitDensity(p, sa);
+            f[57] = computePreservesHoldUpMana(p, sa);
+            f[58] = 0.0;
+            f[59] = 0.0;
+            f[60] = 0.0;
+            f[61] = 0.0;
+        }
     }
 
-    /** Extract 8-dim player-visible snapshot for Cardsformer post-action state-delta auxiliary supervision. */
+    /** Extract 8-dim player-visible snapshot for Cardsformer post-action/next-turn state-delta auxiliary supervision. */
     public static double[] extractDeltaSnapshot(Player p) {
         double[] snap = new double[V5_AUX_DELTA_DIM];
         if (p == null || p.getGame() == null) return snap;
@@ -2095,7 +2717,6 @@ public final class EdhFeatures {
             for (SpellAbility part = sa; part != null && steps < 8; part = part.getSubAbility(), steps++) {
                 String pApi = part.getApi() != null ? part.getApi().name() : "";
                 if (oneOf(pApi, "Pump", "PumpAll", "Protection", "PreventDamage", "Regenerate", "Fog", "Phases")) {
-                    // Exclude negative -X/-X removal pumps already covered by slot 2
                     if ("Pump".equals(pApi) && (part.getParamOrDefault("NumDef", "").startsWith("-")
                         || part.getParamOrDefault("NumAtt", "").startsWith("-"))) {
                         continue;
@@ -2144,10 +2765,40 @@ public final class EdhFeatures {
         return false;
     }
 
+    /** True if `c` is targeted hand disruption (Thoughtseize, Duress, Go Blank, Liliana discard, etc.). */
+    public static boolean isCardHandDisruption(Card c) {
+        if (c == null || c.isLand()) return false;
+        String oracle = c.getOracleText();
+        if (oracle == null) return false;
+        String low = oracle.toLowerCase(Locale.ROOT);
+        return (low.contains("reveals their hand") && (low.contains("discard") || low.contains("exile")))
+            || (low.contains("opponent discards"))
+            || (low.contains("player discards") && low.contains("target"));
+    }
+
+    /** Estimate direct player-burn/reach damage of a non-land card (Play with Fire, Lightning Strike, Sheoldred's Edict, etc.). */
+    public static int directBurnDamageOf(Card c) {
+        if (c == null || c.isLand()) return 0;
+        String oracle = c.getOracleText();
+        if (oracle == null) return 0;
+        String low = oracle.toLowerCase(Locale.ROOT);
+        if (low.contains("any target") || low.contains("target player") || low.contains("target opponent") || low.contains("each opponent")) {
+            if (low.contains("deals 5 damage")) return 5;
+            if (low.contains("deals 4 damage")) return 4;
+            if (low.contains("deals 3 damage")) return 3;
+            if (low.contains("deals 2 damage")) return 2;
+            if (low.contains("deals 1 damage")) return 1;
+            if (low.contains("loses 2 life")) return 2;
+            if (low.contains("loses 3 life")) return 3;
+        }
+        return 0;
+    }
+
     /**
-     * V7/V8 TRAINING-ONLY privileged opponent hand belief target:
+     * V7/V8/V9 TRAINING-ONLY privileged opponent hand belief target:
      * - beliefDim == 3 (V7): `[3 opps x 3]: [has_counter, has_wipe, has_instant_removal]`
-     * - beliefDim == 6 (V8): `[3 opps x 6]: [0..2 identical to V7, 3: combat_trick_or_flash, 4: combo_or_wincon, 5: is_flood_or_screw]`
+     * - beliefDim == 6 (V8): `[3 opps x 6]: [0..2 V7, 3: combat_trick_or_flash, 4: combo_or_wincon, 5: is_flood_or_screw]`
+     * - beliefDim == 10 (V9): `[3 opps x 10]: [0..5 V8, 6: hand_disruption, 7: direct_burn_or_reach, 8: castable_instant_now, 9: pw_or_sweeper_next_turn]`
      * MUST ONLY be called from offline trajectory logging in AlphaZeroDriver.recordTrajectoryWithAr;
      * NEVER called from encodeObservation*, fillPriorityFeatures, AlphaZeroMcts, or inference!
      */
@@ -2156,7 +2807,7 @@ public final class EdhFeatures {
     }
 
     public static double[] encodeOppBeliefTargets(Player p, int beliefDim) {
-        int bDim = beliefDim >= V8_BELIEF_DIM ? V8_BELIEF_DIM : V7_BELIEF_DIM;
+        int bDim = beliefDim >= V9_BELIEF_DIM ? V9_BELIEF_DIM : (beliefDim >= V8_BELIEF_DIM ? V8_BELIEF_DIM : V7_BELIEF_DIM);
         double[] out = new double[OPP_SLOTS * bDim];
         if (p == null || p.getGame() == null) return out;
         List<Player> regs = p.getGame().getRegisteredPlayers();
@@ -2172,6 +2823,8 @@ public final class EdhFeatures {
             int handSz = 0;
             int landsInHand = 0;
             int minNonlandCmc = 99;
+            int oppAvailNow = trueAvailableMana(opp);
+            int oppNextTurnMana = opp.getLandsInPlay().size() + 1;
             for (Card c : opp.getCardsIn(ZoneType.Hand)) {
                 handSz++;
                 if (c.isLand()) {
@@ -2198,6 +2851,20 @@ public final class EdhFeatures {
                         out[base + 4] = 1.0;
                     }
                 }
+                if (bDim >= V9_BELIEF_DIM) {
+                    if (out[base + 6] == 0.0 && isCardHandDisruption(c)) {
+                        out[base + 6] = 1.0;
+                    }
+                    if (out[base + 7] == 0.0 && directBurnDamageOf(c) > 0) {
+                        out[base + 7] = 1.0;
+                    }
+                    if (out[base + 8] == 0.0 && (c.isInstant() || c.hasKeyword(Keyword.FLASH)) && cmc <= oppAvailNow) {
+                        out[base + 8] = 1.0;
+                    }
+                    if (out[base + 9] == 0.0 && (c.isPlaneswalker() || isCardBoardWipe(c)) && cmc <= oppNextTurnMana) {
+                        out[base + 9] = 1.0;
+                    }
+                }
             }
             if (bDim >= V8_BELIEF_DIM && handSz >= 2) {
                 int landsInPlay = opp.getLandsInPlay().size();
@@ -2210,6 +2877,189 @@ public final class EdhFeatures {
             }
         }
         return out;
+    }
+
+    /**
+     * V9 TRAINING-ONLY offline supervision target for `OppDeckBeliefHead`: `[3][56]` exact mirror of `[SELF_DECK]`.
+     * MUST ONLY be called from offline trajectory logging in AlphaZeroDriver; NEVER called during inference/MCTS!
+     */
+    public static double[][] encodeOppDeckProfileTargets(Player p) {
+        double[][] out = new double[OPP_SLOTS][V9_DECK_BELIEF_DIM];
+        if (p == null || p.getGame() == null) return out;
+        Game g = p.getGame();
+        List<Player> regs = g.getRegisteredPlayers();
+        int nPlayers = regs != null ? regs.size() : 0;
+        if (nPlayers < 2 || nPlayers > 4) return out;
+        int selfIdx = regs.indexOf(p);
+        if (selfIdx < 0) return out;
+        int oppCount = Math.min(OPP_SLOTS, nPlayers - 1);
+        for (int rel = 1; rel <= oppCount; rel++) {
+            Player opp = regs.get((selfIdx + rel) % nPlayers);
+            if (opp == null || opp.hasLost() || !opp.isInGame()) continue;
+            out[rel - 1] = encodeOwnDeckProfile(opp, g);
+        }
+        return out;
+    }
+
+    /**
+     * V9 TRAINING-ONLY offline supervision target for `OppHandSemHead`: `[3][32]` L2-normalized mean V5 Oracle embedding
+     * of each alive opponent's hidden hand cards. NEVER called during inference/MCTS!
+     */
+    public static double[][] encodeOppHandSemTargets(Player p) {
+        double[][] out = new double[OPP_SLOTS][V9_HAND_SEM_DIM];
+        if (p == null || p.getGame() == null) return out;
+        List<Player> regs = p.getGame().getRegisteredPlayers();
+        int nPlayers = regs != null ? regs.size() : 0;
+        if (nPlayers < 2 || nPlayers > 4) return out;
+        int selfIdx = regs.indexOf(p);
+        if (selfIdx < 0) return out;
+        int oppCount = Math.min(OPP_SLOTS, nPlayers - 1);
+        for (int rel = 1; rel <= oppCount; rel++) {
+            Player opp = regs.get((selfIdx + rel) % nPlayers);
+            if (opp == null || opp.hasLost() || !opp.isInGame()) continue;
+            double[] sum = new double[V9_HAND_SEM_DIM];
+            int cnt = 0;
+            for (Card c : opp.getCardsIn(ZoneType.Hand)) {
+                if (c == null || c.isLand()) continue;
+                String tl = c.getType() != null ? c.getType().toString() : "";
+                double[] emb = OracleTextEncoder.encodeV5(c.getName(), tl, c.getOracleText());
+                for (int k = 0; k < V9_HAND_SEM_DIM; k++) sum[k] += emb[k];
+                cnt++;
+            }
+            if (cnt > 0) {
+                double normSq = 0.0;
+                for (int k = 0; k < V9_HAND_SEM_DIM; k++) normSq += sum[k] * sum[k];
+                if (normSq > 1e-12) {
+                    double inv = 1.0 / Math.sqrt(normSq);
+                    for (int k = 0; k < V9_HAND_SEM_DIM; k++) out[rel - 1][k] = sum[k] * inv;
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * V9 TRAINING-ONLY Entity-Level Suphx Privileged Oracle Critic features: `[3][52]`:
+     *   0..15: true hidden-hand tactical/castability stats (16d)
+     *  16..47: pooled L2-normalized dense Oracle embedding of opponent's true hand (32d)
+     *  48..51: top-3 library land ratio & avg CMC for opp and self (4d)
+     * STRICTLY offline trajectory logging ONLY; NEVER exported to ONNX or called during inference/MCTS!
+     */
+    public static double[][] encodeOppOraclePrivTargets(Player p) {
+        double[][] out = new double[OPP_SLOTS][V9_ORACLE_PRIV_DIM];
+        if (p == null || p.getGame() == null) return out;
+        List<Player> regs = p.getGame().getRegisteredPlayers();
+        int nPlayers = regs != null ? regs.size() : 0;
+        if (nPlayers < 2 || nPlayers > 4) return out;
+        int selfIdx = regs.indexOf(p);
+        if (selfIdx < 0) return out;
+        double[] selfTop3 = top3LibraryStats(p);
+        int oppCount = Math.min(OPP_SLOTS, nPlayers - 1);
+        for (int rel = 1; rel <= oppCount; rel++) {
+            Player opp = regs.get((selfIdx + rel) % nPlayers);
+            if (opp == null || opp.hasLost() || !opp.isInGame()) continue;
+            double[] row = out[rel - 1];
+            int oppAvail = trueAvailableMana(opp);
+            int[] openMana = publicOpenManaByColor(opp);
+            int handSz = 0, lands = 0, nonlands = 0;
+            int castableNow = 0, castableInstNow = 0, colorCastable = 0;
+            int creatures = 0, removal = 0, wipes = 0, counters = 0, discards = 0, pws = 0, drawTutor = 0;
+            int burnDmg = 0, maxCmc = 0;
+            double cmcSum = 0.0;
+            double[] semSum = new double[V9_HAND_SEM_DIM];
+
+            for (Card c : opp.getCardsIn(ZoneType.Hand)) {
+                if (c == null) continue;
+                handSz++;
+                if (c.isLand()) {
+                    lands++;
+                    continue;
+                }
+                nonlands++;
+                int cmc = Math.max(0, c.getCMC());
+                cmcSum += cmc;
+                if (cmc > maxCmc) maxCmc = cmc;
+                boolean colorOk = true;
+                ManaCost mc = c.getManaCost();
+                if (mc != null && !mc.isNoCost()) {
+                    for (int ci = 0; ci < 5; ci++) {
+                        if (openMana[ci] < mc.getShardCount(WUBRG_SHARDS[ci])) {
+                            colorOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (colorOk) colorCastable++;
+                if (cmc <= oppAvail && colorOk) {
+                    castableNow++;
+                    if (c.isInstant() || c.hasKeyword(Keyword.FLASH)) castableInstNow++;
+                }
+                if (c.isCreature()) creatures++;
+                if (isCardInstantRemoval(c)) removal++;
+                if (isCardBoardWipe(c)) wipes++;
+                if (isInstantCounterspell(c)) counters++;
+                if (isCardHandDisruption(c)) discards++;
+                if (c.isPlaneswalker()) pws++;
+                burnDmg += directBurnDamageOf(c);
+                String o = c.getOracleText() != null ? c.getOracleText().toLowerCase(Locale.ROOT) : "";
+                if (o.contains("draw ") || o.contains("search your library") || o.contains("look at the top")) drawTutor++;
+
+                String tl = c.getType() != null ? c.getType().toString() : "";
+                double[] emb = OracleTextEncoder.encodeV5(c.getName(), tl, c.getOracleText());
+                for (int k = 0; k < V9_HAND_SEM_DIM; k++) semSum[k] += emb[k];
+            }
+
+            row[0] = Math.min(handSz, 7) / 7.0;
+            row[1] = handSz > 0 ? ((double) lands / handSz) : 0.0;
+            row[2] = nonlands > 0 ? Math.min(1.0, (cmcSum / nonlands) / 6.0) : 0.0;
+            row[3] = Math.min(castableNow, 4) / 4.0;
+            row[4] = Math.min(castableInstNow, 3) / 3.0;
+            row[5] = Math.min(creatures, 4) / 4.0;
+            row[6] = Math.min(removal, 3) / 3.0;
+            row[7] = Math.min(wipes, 2) / 2.0;
+            row[8] = Math.min(counters, 3) / 3.0;
+            row[9] = Math.min(discards, 2) / 2.0;
+            row[10] = Math.min(burnDmg, 10) / 10.0;
+            row[11] = Math.min(pws, 2) / 2.0;
+            row[12] = Math.min(drawTutor, 3) / 3.0;
+            row[13] = Math.min(maxCmc, 7) / 7.0;
+            row[14] = nonlands > 0 ? ((double) colorCastable / nonlands) : 0.0;
+            row[15] = (burnDmg >= Math.max(1, p.getLife())) ? 1.0 : 0.0;
+
+            double normSq = 0.0;
+            for (int k = 0; k < V9_HAND_SEM_DIM; k++) normSq += semSum[k] * semSum[k];
+            if (normSq > 1e-12) {
+                double inv = 1.0 / Math.sqrt(normSq);
+                for (int k = 0; k < V9_HAND_SEM_DIM; k++) row[16 + k] = semSum[k] * inv;
+            }
+            double[] oppTop3 = top3LibraryStats(opp);
+            row[48] = oppTop3[0];
+            row[49] = oppTop3[1];
+            row[50] = selfTop3[0];
+            row[51] = selfTop3[1];
+        }
+        return out;
+    }
+
+    /** Offline-only top-3 library quality helper used exclusively inside `encodeOppOraclePrivTargets`. */
+    private static double[] top3LibraryStats(Player pl) {
+        double[] st = new double[2];
+        if (pl == null) return st;
+        var lib = pl.getCardsIn(ZoneType.Library);
+        if (lib == null || lib.isEmpty()) return st;
+        int n = Math.min(3, lib.size());
+        int lands = 0;
+        double cmcSum = 0.0;
+        for (int i = 0; i < n; i++) {
+            Card c = lib.get(i);
+            if (c == null) continue;
+            if (c.isLand()) lands++;
+            else cmcSum += Math.max(0, c.getCMC());
+        }
+        st[0] = lands / (double) n;
+        int nl = Math.max(1, n - lands);
+        st[1] = Math.min(1.0, (cmcSum / nl) / 6.0);
+        return st;
     }
 
     private static boolean oneOf(String s, String... values) {

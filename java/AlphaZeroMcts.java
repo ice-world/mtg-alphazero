@@ -86,6 +86,15 @@ public final class AlphaZeroMcts {
     private static final boolean MULTI_OPP_STACK_RESPONSE = Boolean.parseBoolean(System.getProperty("az.mcts.multiOppStackResponse", "false"));
     private static final double ANTI_KINGMAKING_WEIGHT = Double.parseDouble(System.getProperty("az.mcts.antiKingmakingWeight", "0.0"));
 
+    // V9 Long-Horizon Search Upgrades (all backward-compatible defaults so V5/V7/V8 behavior is preserved when disabled)
+    private static final double LEAF_ABS_WEIGHT = Double.parseDouble(System.getProperty("az.mcts.leafAbsWeight", "0.0"));
+    private static final boolean ONE_CYCLE_LOOKAHEAD = Boolean.parseBoolean(System.getProperty("az.mcts.oneCycleLookahead", "false"));
+    private static final boolean COMBAT_LOOKAHEAD = Boolean.parseBoolean(System.getProperty("az.mcts.combatLookahead", "false"));
+    private static final boolean GUARD_TRIVIAL_BYPASS = Boolean.parseBoolean(System.getProperty("az.mcts.guardTrivialBypass", "false"));
+    private static final double GAME_BUDGET_SEC = Double.parseDouble(System.getProperty("az.mcts.gameBudgetSec", "0.0"));
+    private static final boolean V9_ONLY_SEARCH = Boolean.parseBoolean(System.getProperty("az.mcts.v9OnlySearch", "false"));
+    private static final double NON_V9_NN_VALUE_WEIGHT_CAP = Double.parseDouble(System.getProperty("az.mcts.nonV9NnValueWeightCap", "1.0"));
+
     private static final class PendingLeaf {
         final Route route;
         final EdhFeatures.Observation leafObs;
@@ -107,10 +116,12 @@ public final class AlphaZeroMcts {
     private static boolean activeRootFullCap = true;
     private static double activeRootEffNnW = 0.0;
     private static double activeRootMaxOppWinProb = 0.25;
+    private static int activeRootNumPlayers = 4;
+    private static boolean activeRootIsV9 = false;
     private static final List<PendingLeaf> pendingLeaves = new ArrayList<>(8);
 
     private static String gameId;
-    private static long gameSeed, elapsedNanos;
+    private static long gameSeed, elapsedNanos, gameStartNanos;
     private static final int[] mainTurn = new int[4];
     private static final int[] mainTurnUses = new int[4];
     private static final int[] atkTurn = new int[4];
@@ -136,6 +147,7 @@ public final class AlphaZeroMcts {
     private static int upkeepWindows, upkeepSearched, upkeepChanged, upkeepTrials, upkeepValid;
     private static int combatBeginWindows, combatBeginSearched, combatBeginChanged, combatBeginTrials, combatBeginValid;
     private static int comboExtended, oppLookaheads, oppCrackbackCombats, oppStackResponses, beamExpanded;
+    private static int selfLookaheadResponses, oneCycleRollouts, main2GreedyPlays, attackLookaheads, blockLookaheads, trivialBypassGuarded, clockThrottled;
     private static int fullCapSearched, fastCapSearched, trivialBypassed, gtCfrTriggered, batchedLeafCalls, batchedLeafItems;
     private static final Map<String, Integer> errors = new TreeMap<>();
 
@@ -147,6 +159,7 @@ public final class AlphaZeroMcts {
         gameId = id;
         gameSeed = seed;
         elapsedNanos = 0;
+        gameStartNanos = System.nanoTime();
         clearRootSearchContext();
         BeliefDeterminizer.resetStats();
         Arrays.fill(mainTurn, -1);
@@ -174,6 +187,7 @@ public final class AlphaZeroMcts {
         upkeepWindows = upkeepSearched = upkeepChanged = upkeepTrials = upkeepValid = 0;
         combatBeginWindows = combatBeginSearched = combatBeginChanged = combatBeginTrials = combatBeginValid = 0;
         comboExtended = oppLookaheads = oppCrackbackCombats = oppStackResponses = beamExpanded = 0;
+        selfLookaheadResponses = oneCycleRollouts = main2GreedyPlays = attackLookaheads = blockLookaheads = trivialBypassGuarded = clockThrottled = 0;
         fullCapSearched = fastCapSearched = trivialBypassed = gtCfrTriggered = batchedLeafCalls = batchedLeafItems = 0;
         errors.clear();
     }
@@ -184,6 +198,8 @@ public final class AlphaZeroMcts {
         m.put("gumbel", USE_GUMBEL);
         m.put("gumbelMinMaxNorm", GUMBEL_MIN_MAX_NORM);
         m.put("beliefDeterminize", BELIEF_DETERMINIZE);
+        m.put("oneCycleLookahead", ONE_CYCLE_LOOKAHEAD);
+        m.put("combatLookahead", COMBAT_LOOKAHEAD);
         m.put("mainWindows", mainWindows);
         m.put("mainSearched", mainSearched);
         m.put("mainChanged", mainChanged);
@@ -226,14 +242,23 @@ public final class AlphaZeroMcts {
         m.put("oppLookaheads", oppLookaheads);
         m.put("oppCrackbackCombats", oppCrackbackCombats);
         m.put("oppStackResponses", oppStackResponses);
+        m.put("selfLookaheadResponses", selfLookaheadResponses);
+        m.put("oneCycleRollouts", oneCycleRollouts);
+        m.put("main2GreedyPlays", main2GreedyPlays);
+        m.put("attackLookaheads", attackLookaheads);
+        m.put("blockLookaheads", blockLookaheads);
         m.put("beamExpanded", beamExpanded);
         m.put("fullCapSearched", fullCapSearched);
         m.put("fastCapSearched", fastCapSearched);
         m.put("trivialBypassed", trivialBypassed);
+        m.put("trivialBypassGuarded", trivialBypassGuarded);
+        m.put("clockThrottled", clockThrottled);
         m.put("gtCfrTriggered", gtCfrTriggered);
         m.put("beliefDeterminizations", BeliefDeterminizer.totalDeterminizations);
         m.put("beliefStrippedHidden", BeliefDeterminizer.totalStrippedHiddenCards);
         m.put("beliefManaAwareProxies", BeliefDeterminizer.totalManaAwareProxies);
+        m.put("beliefMetaPoolSamples", BeliefDeterminizer.totalMetaPoolSamples);
+        m.put("beliefOpenWorldFallbacks", BeliefDeterminizer.totalOpenWorldFallbacks);
         m.put("batchedLeafCalls", batchedLeafCalls);
         m.put("batchedLeafItems", batchedLeafItems);
         m.put("ms", elapsedNanos / 1e6);
@@ -494,8 +519,11 @@ public final class AlphaZeroMcts {
         String prefix = attacking ? "attack:" : "block:";
         List<Choice> out = new ArrayList<>(plans.size());
         for (int i = 0; i < plans.size(); i++) {
-            String key = i == 0 ? (prefix + "native") : i == 1 ? (prefix + "none") : (prefix + plans.get(i).signature());
-            out.add(new Choice(key, null, probs[i]));
+            EdhCombat.Plan pl = plans.get(i);
+            String key = pl.isNative
+                ? (prefix + "native")
+                : (pl.map.isEmpty() ? (prefix + "none") : (prefix + pl.signature()));
+            out.add(new Choice(key, null, probs[i], i, null));
         }
         return out;
     }
@@ -649,10 +677,10 @@ public final class AlphaZeroMcts {
             // Exact root attack realization avoids sim-copy defender-list drift (e.g. Planeswalker/tax cards)
             if (route.edges.isEmpty() && route.forcedRootKey != null && rootPlans != null && rootPlans.containsKey(route.forcedRootKey)) {
                 route.pushDirectEdge(route.forcedRootKey);
-                if ("attack:native".equals(route.forcedRootKey)) {
+                EdhCombat.Plan pl = rootPlans.get(route.forcedRootKey);
+                if (pl == null || pl.isNative || "attack:native".equals(route.forcedRootKey)) {
                     super.declareAttackers(p, combat);
                 } else {
-                    EdhCombat.Plan pl = rootPlans.get(route.forcedRootKey);
                     CombatRealizer.realizeAttack(p.getGame(), p, combat, getAi(), new CombatMapAnswer(pl.map));
                 }
                 return;
@@ -665,8 +693,10 @@ public final class AlphaZeroMcts {
             }
             List<Choice> actions = buildCombatChoices(p, obs, plans, null, true);
             Choice which = route.decide(new ArrayList<>(actions));
-            int ix = actions.indexOf(which);
-            if (ix <= 0) {
+            int ix = (which != null && which.origIdx() >= 0 && which.origIdx() < plans.size())
+                ? which.origIdx()
+                : actions.indexOf(which);
+            if (ix < 0 || ix >= plans.size() || plans.get(ix).isNative) {
                 super.declareAttackers(p, combat);
             } else {
                 CombatRealizer.realizeAttack(p.getGame(), p, combat, getAi(), new CombatMapAnswer(plans.get(ix).map));
@@ -697,10 +727,10 @@ public final class AlphaZeroMcts {
             lastCombat = combat;
             if (route.edges.isEmpty() && route.forcedRootKey != null && rootPlans != null && rootPlans.containsKey(route.forcedRootKey)) {
                 route.pushDirectEdge(route.forcedRootKey);
-                if ("block:native".equals(route.forcedRootKey)) {
+                EdhCombat.Plan pl = rootPlans.get(route.forcedRootKey);
+                if (pl == null || pl.isNative || "block:native".equals(route.forcedRootKey)) {
                     super.declareBlockers(p, combat);
                 } else {
-                    EdhCombat.Plan pl = rootPlans.get(route.forcedRootKey);
                     CombatRealizer.realizeBlock(p.getGame(), p, combat, new CombatMapAnswer(pl.map));
                 }
                 return;
@@ -713,8 +743,10 @@ public final class AlphaZeroMcts {
             }
             List<Choice> actions = buildCombatChoices(p, obs, plans, null, false);
             Choice which = route.decide(new ArrayList<>(actions));
-            int ix = actions.indexOf(which);
-            if (ix <= 0) {
+            int ix = (which != null && which.origIdx() >= 0 && which.origIdx() < plans.size())
+                ? which.origIdx()
+                : actions.indexOf(which);
+            if (ix < 0 || ix >= plans.size() || plans.get(ix).isNative) {
                 super.declareBlockers(p, combat);
             } else {
                 CombatRealizer.realizeBlock(p.getGame(), p, combat, new CombatMapAnswer(plans.get(ix).map));
@@ -1023,11 +1055,18 @@ public final class AlphaZeroMcts {
         return best;
     }
 
-    private static void beginRootSearchContext(AlphaZeroNet.EncodedObs enc, boolean fullCap) {
+    private static boolean useV9SearchFeatures() {
+        return !V9_ONLY_SEARCH || activeRootIsV9;
+    }
+
+    private static void beginRootSearchContext(Game g, AlphaZeroNet.EncodedObs enc, boolean fullCap) {
+        AlphaZeroNet curNet = AlphaZeroDriver.currentNet();
+        activeRootIsV9 = (curNet != null && curNet.isV9());
         activeRootOppBeliefProbs = (enc != null && enc.v5 != null) ? enc.v5.oppBeliefProbs : null;
         activeRootFullCap = fullCap;
         activeRootEffNnW = computeEffectiveNnValueWeight(activeRootOppBeliefProbs);
         activeRootMaxOppWinProb = maxOppWinProb(enc);
+        activeRootNumPlayers = (g != null) ? g.getRegisteredPlayers().size() : 4;
         pendingLeaves.clear();
     }
 
@@ -1036,11 +1075,56 @@ public final class AlphaZeroMcts {
         activeRootFullCap = true;
         activeRootEffNnW = Math.min(NN_VALUE_WEIGHT, NN_VALUE_WEIGHT_CAP);
         activeRootMaxOppWinProb = 0.25;
+        activeRootNumPlayers = 4;
+        activeRootIsV9 = false;
         pendingLeaves.clear();
     }
 
+    /** V9 Dynamic Game-Clock Throttle: smoothly downshifts sims near the per-game budget to guarantee >=99% completion. */
+    private static int throttleSimsByGameClock(int simBudget) {
+        if (simBudget <= 0 || GAME_BUDGET_SEC <= 0.0 || gameStartNanos <= 0L) return simBudget;
+        double frac = ((System.nanoTime() - gameStartNanos) * 1e-9) / GAME_BUDGET_SEC;
+        if (frac >= 0.95) {
+            clockThrottled++;
+            return 0;
+        }
+        if (frac >= 0.85) {
+            clockThrottled++;
+            return Math.max(4, simBudget / 4);
+        }
+        if (frac >= 0.65) {
+            clockThrottled++;
+            return Math.max(4, simBudget / 2);
+        }
+        return simBudget;
+    }
+
+    /** V9 Trivial-Bypass Guard: do NOT skip MCTS when opp holds >=2 open mana + cards, or lethal/2-turn clock is live. */
+    private static boolean hasTrivialBypassHazard(Game g, Player p) {
+        if (!GUARD_TRIVIAL_BYPASS || !useV9SearchFeatures() || g == null || p == null) return false;
+        int myLife = Math.max(1, p.getLife());
+        int myUntappedPower = 0;
+        for (Card c : p.getCreaturesInPlay()) {
+            if (c != null && !c.isTapped() && c.getNetPower() > 0) myUntappedPower += c.getNetPower();
+        }
+        for (Player opp : g.getPlayers()) {
+            if (opp == null || opp == p || opp.hasLost() || !opp.isInGame()) continue;
+            if (!opp.getCardsIn(ZoneType.Hand).isEmpty() && EdhFeatures.trueAvailableMana(opp) >= 2) {
+                return true;
+            }
+            int oppPower = 0;
+            for (Card c : opp.getCreaturesInPlay()) {
+                if (c != null && c.getNetPower() > 0) oppPower += c.getNetPower();
+            }
+            if (oppPower * 2 >= myLife) return true;
+            if (myUntappedPower * 2 >= Math.max(1, opp.getLife())) return true;
+        }
+        return false;
+    }
+
     private static double computeEffectiveNnValueWeight(double[][] beliefProbs) {
-        double w = Math.max(0.0, Math.min(NN_VALUE_WEIGHT, NN_VALUE_WEIGHT_CAP));
+        double seatCap = activeRootIsV9 ? NN_VALUE_WEIGHT_CAP : Math.min(NN_VALUE_WEIGHT_CAP, NON_V9_NN_VALUE_WEIGHT_CAP);
+        double w = Math.max(0.0, Math.min(NN_VALUE_WEIGHT, seatCap));
         if (w <= 0.0 || !UNCERTAINTY_ADAPTIVE_VAL || beliefProbs == null) return w;
         // Mean normalized Bernoulli variance 4 * b * (1 - b) in [0, 1] across opponent belief entries
         double sumVar = 0.0;
@@ -1079,15 +1163,193 @@ public final class AlphaZeroMcts {
     }
 
     /**
-     * V8 Upgrade 1: Opponent-Turn + Crackback Combat Lookahead on an already determinized simulation copy.
-     * Advances to the next opponent's MAIN1 (up to 2 fast non-simulated native plays), and when
-     * `CRACKBACK_LOOKAHEAD` is enabled, continues through that opponent's Combat (`advanceOppCombat`) so MCTS
-     * directly observes crackback damage/lethal from tapping out or leaving 0 blockers!
+     * V9 Fast Self Instant Response inside 1-Cycle Lookahead:
+     * When `p` holds open mana and castable instant/flash cards during the opponent's turn (stack response,
+     * pre-combat removal/flash blocker, or end-step flash/draw), evaluates `p`'s legal priority menu with the
+     * neural policy prior (zero OS threads, zero recursion) and plays the argmax non-delegate action if better than Pass.
+     */
+    private static boolean runSelfInstantResponse(Game g, Player p) {
+        if (g == null || p == null || g.isGameOver() || !p.isInGame()) return false;
+        int openMana = EdhFeatures.trueAvailableMana(p);
+        if (openMana <= 0) return false;
+        boolean hasCastableInstant = false;
+        for (Card c : p.getCardsIn(ZoneType.Hand)) {
+            if (c == null || c.isLand()) continue;
+            if ((c.isInstant() || c.hasKeyword(Keyword.FLASH)) && c.getCMC() <= openMana + 1) {
+                hasCastableInstant = true;
+                break;
+            }
+        }
+        if (!hasCastableInstant) return false;
+        AlphaZeroNet curNet = AlphaZeroDriver.currentNet();
+        if (curNet == null || curNet.isLinearOnly()) return false;
+
+        PhaseHandler ph = g.getPhaseHandler();
+        Player savedPrio = ph != null ? ph.getPriorityPlayer() : null;
+        try {
+            if (ph != null) ph.setPriority(p);
+            AnvilOptions.invalidate(g, p);
+            EdhFeatures.Observation obs = AlphaZeroDriver.encodeForSeat(p, 0.0);
+            List<AlphaZeroDriver.Move> menu = AlphaZeroDriver.buildPriorityMenu(p, obs);
+            if (menu == null || menu.size() <= 2) return false;
+            List<Choice> choices = buildPriorityChoices(p, obs, menu, null, true);
+            int bestIdx = 1; // index 1 = Pass
+            double bestPrior = (choices.size() > 1) ? choices.get(1).prior() : 0.0;
+            for (int i = 2; i < choices.size(); i++) {
+                AlphaZeroDriver.Move m = choices.get(i).move();
+                if (m == null || m.sa == null || m.sa.isLandAbility()) continue;
+                if (choices.get(i).prior() > bestPrior) {
+                    bestPrior = choices.get(i).prior();
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx >= 2) {
+                Step step = applyMainStep(g, p, choices.get(bestIdx).move(), null);
+                if (step == Step.PLAY) {
+                    selfLookaheadResponses++;
+                    return true;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort self instant response inside simulation copy
+        } finally {
+            if (ph != null && savedPrio != null) {
+                try {
+                    ph.setPriority(savedPrio);
+                } catch (RuntimeException ignored) {}
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Post-Combat MAIN2 Continuation inside MAIN1 Cross-Combat Rollouts:
+     * Gives `PASS` in MAIN1 full, symmetric credit for casting non-haste creatures, lands, and sorceries in MAIN2
+     * after combat resolves (eliminating the artificial MAIN1->MAIN2 horizon cutoff that forced non-haste plays in MAIN1).
+     * Uses the neural policy prior greedily (stopping whenever PASS beats all non-delegate plays) with zero OS threads.
+     */
+    private static void playGreedyMain2(Game g, Player p, int maxSteps) {
+        playGreedyMainPhase(g, p, PhaseType.MAIN2, maxSteps);
+    }
+
+    private static void playGreedyMainPhase(Game g, Player p, PhaseType targetPhase, int maxSteps) {
+        if (g == null || p == null || maxSteps <= 0 || g.isGameOver() || !p.isInGame()) return;
+        PhaseHandler ph = g.getPhaseHandler();
+        if (ph == null || !ph.is(targetPhase) || !ph.isPlayerTurn(p) || !g.getStack().isEmpty()) return;
+        AlphaZeroNet curNet = AlphaZeroDriver.currentNet();
+        if (curNet == null) return;
+
+        Player savedPrio = ph.getPriorityPlayer();
+        try {
+            for (int step = 0; step < maxSteps; step++) {
+                if (g.isGameOver() || !p.isInGame() || !ph.is(targetPhase)
+                    || !ph.isPlayerTurn(p) || !g.getStack().isEmpty()) {
+                    break;
+                }
+                ph.setPriority(p);
+                AnvilOptions.invalidate(g, p);
+                EdhFeatures.Observation obs = AlphaZeroDriver.encodeForSeat(p, 0.0);
+                List<AlphaZeroDriver.Move> menu = AlphaZeroDriver.buildPriorityMenu(p, obs);
+                if (menu == null || menu.size() <= 2) break;
+                List<Choice> choices = buildPriorityChoices(p, obs, menu, null, true);
+                int bestIdx = 1; // index 1 = Pass; index 0 = Delegate (excluded)
+                double bestPrior = (choices.size() > 1) ? choices.get(1).prior() : 0.0;
+                for (int i = 2; i < choices.size(); i++) {
+                    AlphaZeroDriver.Move m = choices.get(i).move();
+                    if (m == null || m.sa == null) continue;
+                    if (choices.get(i).prior() > bestPrior) {
+                        bestPrior = choices.get(i).prior();
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx < 2) break;
+                Step res = applyMainStep(g, p, choices.get(bestIdx).move(), null);
+                if (res != Step.PLAY) break;
+                main2GreedyPlays++;
+            }
+        } catch (RuntimeException ignored) {
+            // Safe best-effort main-phase continuation inside simulation copy
+        } finally {
+            if (savedPrio != null) {
+                try {
+                    ph.setPriority(savedPrio);
+                } catch (RuntimeException ignored) {}
+            }
+        }
+    }
+
+    /**
+     * V9 1v1 Block 1-Cycle Lookahead:
+     * After resolving current blockers (`COMBAT_END` / `MAIN2` on opponent's turn), continues through:
+     *   1) Opponent MAIN2 (up to 2 fast spells — catches burn/follow-up lethal if we failed to block!)
+     *   2) `p`'s next untap turn (MAIN1 greedy plays + fast combat + MAIN2 greedy plays)
+     *   3) Opponent's NEXT turn (MAIN1 + opponent's next attack swing -> back to `p`'s untap MAIN1)
+     * So if not blocking drops `p` into lethal range on opp's Main2 or next attack, `g.isGameOver()` returns -1.0!
+     */
+    private static void advanceAfterBlockOneCycle(Game g, Player p) {
+        if (g == null || p == null || g.isGameOver() || !p.isInGame()) return;
+        for (Player pl : g.getPlayers()) {
+            if (pl.getController() instanceof PlayerControllerAi ai) {
+                ai.getAi().setUseSimulation(null);
+            }
+        }
+        PhaseHandler ph = g.getPhaseHandler();
+        blockLookaheads++;
+        try {
+            settleStack(g, p);
+            if (g.isGameOver() || !p.isInGame()) return;
+            Player cur = ph.getPlayerTurn();
+            if (cur != null && cur != p && cur.isInGame()) {
+                if (ph.is(PhaseType.COMBAT_END)) {
+                    ph.devAdvanceToPhase(PhaseType.MAIN2, () -> settleStack(g, p));
+                }
+                if (!g.isGameOver() && p.isInGame() && cur.isInGame()
+                    && ph.getPlayerTurn() == cur && ph.is(PhaseType.MAIN2)
+                    && cur.getController() instanceof PlayerControllerAi oppAi) {
+                    for (int k = 0; k < 2 && !g.isGameOver() && p.isInGame() && cur.isInGame(); k++) {
+                        SpellAbility play = findFastHandMain1Play(g, cur, oppAi);
+                        if (play == null) break;
+                        if (!oppAi.playChosenSpellAbility(play)) break;
+                        settleStack(g, p);
+                    }
+                }
+            }
+            if (g.isGameOver() || !p.isInGame()) return;
+            // Advance to p's untap MAIN1 and play a quick greedy turn (MAIN1 -> Combat -> MAIN2)
+            if (!ph.devAdvanceThroughTurnEnd(PhaseType.MAIN1, () -> settleStack(g, p))) return;
+            if (g.isGameOver() || !p.isInGame()) return;
+            if (ph.getPlayerTurn() == p && ph.is(PhaseType.MAIN1)) {
+                playGreedyMainPhase(g, p, PhaseType.MAIN1, 2);
+                if (!g.isGameOver() && p.isInGame() && hasPotentialAttacker(p)) {
+                    advanceOppCombat(g, p, false);
+                }
+                if (!g.isGameOver() && p.isInGame() && ph.getPlayerTurn() == p) {
+                    if (ph.getPhase().isBefore(PhaseType.MAIN2, false)) {
+                        ph.devAdvanceToPhase(PhaseType.MAIN2, () -> settleStack(g, p));
+                    }
+                    playGreedyMainPhase(g, p, PhaseType.MAIN2, 2);
+                }
+            }
+            if (g.isGameOver() || !p.isInGame()) return;
+            // Advance through opponent's NEXT turn (Main1 + next combat swing) so 2-turn lethal is directly visible
+            advanceOneOpponentTurn(g, p);
+        } catch (RuntimeException ignored) {
+            // Safe best-effort post-block 1-cycle lookahead
+        }
+    }
+
+    /**
+     * V8/V9 Opponent-Turn + Crackback Combat + 1-Cycle Lookahead with Self Instant Response.
+     * Advances to the next opponent's MAIN1 (up to 2 fast non-simulated native plays), allows `p` up to 1 fast
+     * neural-prior instant/flash response when `ONE_CYCLE_LOOKAHEAD` is active (on opp stack, COMBAT_BEGIN, or EOT),
+     * runs opponent Combat (`advanceOppCombat`), and in 1v1 with `ONE_CYCLE_LOOKAHEAD` advances cleanly to `p`'s
+     * next untap MAIN1 so holding up counters/removal/flash shows full 1-cycle payoff inside MCTS!
      */
     private static void advanceOneOpponentTurn(Game g, Player p) {
         if (g.isGameOver() || !p.isInGame()) return;
         PhaseHandler ph = g.getPhaseHandler();
         oppLookaheads++;
+        int selfResponses = 0;
         try {
             settleStack(g, p);
             if (g.isGameOver() || !p.isInGame()) return;
@@ -1098,15 +1360,38 @@ public final class AlphaZeroMcts {
                 && cur.getController() instanceof PlayerControllerAi oppAi) {
                 // Critical: disable nested Forge GameSimulator inside our MCTS rollout!
                 oppAi.getAi().setUseSimulation(null);
+                boolean useOneCycle = ONE_CYCLE_LOOKAHEAD && useV9SearchFeatures();
                 for (int k = 0; k < 2 && !g.isGameOver() && p.isInGame() && cur.isInGame(); k++) {
                     SpellAbility play = findFastHandMain1Play(g, cur, oppAi);
                     if (play == null) break;
+                    boolean isSpell = !play.isLandAbility();
                     if (!oppAi.playChosenSpellAbility(play)) break;
+                    if (useOneCycle && isSpell && selfResponses < 1 && !g.getStack().isEmpty()) {
+                        if (runSelfInstantResponse(g, p)) {
+                            selfResponses++;
+                        }
+                    }
                     settleStack(g, p);
                 }
                 if (CRACKBACK_LOOKAHEAD && !g.isGameOver() && p.isInGame() && cur.isInGame() && hasPotentialAttacker(cur)) {
                     oppCrackbackCombats++;
-                    advanceOppCombat(g, p);
+                    selfResponses += advanceOppCombat(g, p, useOneCycle && selfResponses < 1);
+                }
+                // V9 1-Cycle Lookahead (1v1): give p an EOT flash/instant check if unused, then advance to p's next untap MAIN1
+                if (useOneCycle && activeRootNumPlayers <= 2 && !g.isGameOver() && p.isInGame()) {
+                    if (selfResponses < 1 && ph.getPlayerTurn() == cur && ph.getPhase().isBefore(PhaseType.END_OF_TURN, false)) {
+                        if (ph.devAdvanceToPhase(PhaseType.END_OF_TURN, () -> settleStack(g, p))
+                            && !g.isGameOver() && p.isInGame() && ph.is(PhaseType.END_OF_TURN)) {
+                            if (runSelfInstantResponse(g, p)) {
+                                selfResponses++;
+                            }
+                        }
+                    }
+                    if (!g.isGameOver() && p.isInGame() && ph.getPlayerTurn() == cur) {
+                        if (ph.devAdvanceThroughTurnEnd(PhaseType.MAIN1, () -> settleStack(g, p))) {
+                            oneCycleRollouts++;
+                        }
+                    }
                 }
             }
         } catch (RuntimeException ignored) {
@@ -1154,7 +1439,11 @@ public final class AlphaZeroMcts {
     }
 
     private static void advanceOppCombat(Game g, Player p) {
-        if (g.isGameOver() || !p.isInGame()) return;
+        advanceOppCombat(g, p, false);
+    }
+
+    private static int advanceOppCombat(Game g, Player p, boolean allowSelfCombatBeginResponse) {
+        if (g.isGameOver() || !p.isInGame()) return 0;
         for (Player pl : g.getPlayers()) {
             if (pl != p && pl.getController() instanceof PlayerControllerAi ai) {
                 ai.getAi().setUseSimulation(null);
@@ -1162,6 +1451,7 @@ public final class AlphaZeroMcts {
         }
         PhaseHandler ph = g.getPhaseHandler();
         int initialTurn = ph.getTurn();
+        int responded = 0;
         try {
             for (int step = 0; step < 10 && !g.isGameOver() && p.isInGame(); step++) {
                 settleStack(g, p);
@@ -1169,14 +1459,20 @@ public final class AlphaZeroMcts {
                     || ph.getTurn() != initialTurn
                     || ph.is(PhaseType.COMBAT_END)
                     || ph.is(PhaseType.MAIN2)) {
-                    return;
+                    return responded;
                 }
-                if (!ph.searchNextPhase()) return;
+                if (allowSelfCombatBeginResponse && responded == 0 && ph.is(PhaseType.COMBAT_BEGIN)) {
+                    if (runSelfInstantResponse(g, p)) {
+                        responded++;
+                    }
+                }
+                if (!ph.searchNextPhase()) return responded;
             }
             settleStack(g, p);
         } catch (RuntimeException ignored) {
             // Safe best-effort combat rollout; evaluate whatever state was reached
         }
+        return responded;
     }
 
     private static double commanderEngineScore(Player p) {
@@ -1200,11 +1496,60 @@ public final class AlphaZeroMcts {
         return cnt;
     }
 
+    private static double lifeCurve1v1(int life) {
+        double l = Math.max(1.0, (double) life);
+        return 12.0 * Math.min(l, 25.0) + 180.0 * Math.log(l / 20.0);
+    }
+
+    /**
+     * Static board score wrapper that fixes Forge GameStateEvaluator's severe 1v1 life-vs-creature distortion
+     * (Forge values 1 life = 2 pts vs a 1/1 token = 105 pts, causing static-heavy MCTS to refuse attacking/blocking).
+     * Leaves 4-player Commander (activeRootNumPlayers > 2) untouched for 100% backward compatibility.
+     */
+    private static int adjustedStaticScore(Game g, Player p, GameStateEvaluator eval) {
+        int base = eval.searchStaticScore(g, p).value;
+        if (activeRootNumPlayers > 2 || g == null || p == null || !p.isInGame()) {
+            return base;
+        }
+        Player opp = null;
+        for (Player pl : g.getPlayers()) {
+            if (pl != p && pl.isInGame() && !pl.hasLost()) {
+                opp = pl;
+                break;
+            }
+        }
+        if (opp == null) return base;
+        int myLife = p.getLife();
+        int oppLife = opp.getLife();
+        double adj = lifeCurve1v1(myLife) - lifeCurve1v1(oppLife);
+
+        int myPow = 0, myBlkTough = 0, oppPow = 0, oppBlkTough = 0;
+        for (Card c : p.getCreaturesInPlay()) {
+            if (c == null) continue;
+            if (!c.hasKeyword(Keyword.DEFENDER)) myPow += Math.max(0, c.getNetCombatDamage());
+            if (c.isUntapped()) myBlkTough += Math.max(0, c.getNetToughness());
+        }
+        for (Card c : opp.getCreaturesInPlay()) {
+            if (c == null) continue;
+            if (!c.hasKeyword(Keyword.DEFENDER)) oppPow += Math.max(0, c.getNetCombatDamage());
+            if (c.isUntapped()) oppBlkTough += Math.max(0, c.getNetToughness());
+        }
+        if (oppPow > 0 && myLife <= oppPow) {
+            double scale = (myBlkTough >= oppPow) ? 0.45 : 1.0;
+            adj -= scale * Math.min(260.0, 22.0 * (oppPow - myLife + 2));
+        }
+        if (myPow > 0 && oppLife <= myPow) {
+            double scale = (oppBlkTough >= myPow) ? 0.45 : 1.0;
+            adj += scale * Math.min(200.0, 16.0 * (myPow - oppLife + 2));
+        }
+        return base + (int) Math.round(adj);
+    }
+
     private static double computeStaticLeafVal(
         Game g, Player p, GameStateEvaluator eval, int initialStaticScore,
         double initialHoldReadiness, double initialCmdEngine, double extraStaticPenalty
     ) {
-        double staticVal = Math.tanh(((double) eval.searchStaticScore(g, p).value - initialStaticScore) / 400.0);
+        double staticVal = Math.tanh(((double) adjustedStaticScore(g, p, eval) - initialStaticScore) / 400.0);
         if (COUNTER_HOLD_BONUS > 0.0 && initialHoldReadiness >= 0.0) {
             double holdDelta = COUNTER_HOLD_BONUS * (EdhFeatures.counterHoldReadiness(p) - initialHoldReadiness);
             staticVal = Math.max(-1.0, Math.min(1.0, staticVal + holdDelta));
@@ -1228,16 +1573,21 @@ public final class AlphaZeroMcts {
     ) {
         double nnVal = curNet.valueFromEncoded(leafEnc);
         double nnDelta = Math.tanh((nnVal - rootNnV) * 2.5);
-        if (ANTI_KINGMAKING_WEIGHT > 0.0 && leafEnc != null && leafEnc.v5 != null) {
+        double effLeafAbsW = useV9SearchFeatures() ? LEAF_ABS_WEIGHT : 0.0;
+        double nnSignal = (effLeafAbsW > 0.0)
+            ? (effLeafAbsW * Math.max(-1.0, Math.min(1.0, nnVal)) + (1.0 - effLeafAbsW) * nnDelta)
+            : nnDelta;
+        // Auto-disable anti-kingmaking in 2-player (1v1) games where zero-sum opp win prob = 1 - self win prob
+        if (ANTI_KINGMAKING_WEIGHT > 0.0 && activeRootNumPlayers > 2 && leafEnc != null && leafEnc.v5 != null) {
             double leafMaxOpp = maxOppWinProb(leafEnc);
             if (leafMaxOpp > 0.40) {
                 double kingmakeDelta = leafMaxOpp - activeRootMaxOppWinProb;
                 if (kingmakeDelta > 0.0) {
-                    nnDelta = Math.max(-1.0, Math.min(1.0, nnDelta - ANTI_KINGMAKING_WEIGHT * kingmakeDelta * 2.5));
+                    nnSignal = Math.max(-1.0, Math.min(1.0, nnSignal - ANTI_KINGMAKING_WEIGHT * kingmakeDelta * 2.5));
                 }
             }
         }
-        return effNnW * nnDelta + (1.0 - effNnW) * staticVal;
+        return effNnW * nnSignal + (1.0 - effNnW) * staticVal;
     }
 
     private static double evaluateLeaf(
@@ -1322,7 +1672,7 @@ public final class AlphaZeroMcts {
         g.AI_TIMEOUT = 2;
 
         GameStateEvaluator eval = new GameStateEvaluator();
-        int initialStatic = eval.searchStaticScore(g, p).value;
+        int initialStatic = adjustedStaticScore(g, p, eval);
         double initialHold = fromAttack ? -1.0 : EdhFeatures.counterHoldReadiness(p);
         double initialCmdEngine = commanderEngineScore(p);
         int initialCreatures = p.getCreaturesInPlay().size();
@@ -1370,14 +1720,20 @@ public final class AlphaZeroMcts {
             CombatProjection proj = new CombatProjection(g, p, route, rootPlans);
             p.runWithController(() -> advanceCrossCombat(g, p, route, fromAttack), proj);
         }
-        if (!fromAttack && !g.isGameOver() && p.isInGame() && shouldRunOppLookahead(seed)) {
+        boolean doAtkLookahead = fromAttack && COMBAT_LOOKAHEAD && useV9SearchFeatures() && activeRootNumPlayers <= 2;
+        if ((!fromAttack || doAtkLookahead) && !g.isGameOver() && p.isInGame()) {
+            playGreedyMain2(g, p, fromAttack ? 2 : 3);
+        }
+        if (((!fromAttack && shouldRunOppLookahead(seed)) || doAtkLookahead) && !g.isGameOver() && p.isInGame()) {
+            if (doAtkLookahead) attackLookaheads++;
             advanceOneOpponentTurn(g, p);
         }
         if (route.edges.isEmpty()) return 0;
         double extraStaticPenalty = (castBoardPumpFinisher && initialCreatures <= 2
             && countAliveOpps(g, p) >= initialAliveOpps) ? -0.12 : 0.0;
+        double leafSurface = (fromAttack && !doAtkLookahead) ? 0.5 : 0.0;
         finishLeafAndBackup(
-            route, g, p, eval, initialStatic, rootNnV, fromAttack ? 0.5 : 0.0, initialHold, initialCmdEngine, extraStaticPenalty);
+            route, g, p, eval, initialStatic, rootNnV, leafSurface, initialHold, initialCmdEngine, extraStaticPenalty);
         if (route.extraCombat) extraCombats++;
         return route.edges.size();
     }
@@ -1402,13 +1758,17 @@ public final class AlphaZeroMcts {
         g.AI_TIMEOUT = 2;
 
         GameStateEvaluator eval = new GameStateEvaluator();
-        int initialStatic = eval.searchStaticScore(g, p).value;
+        int initialStatic = adjustedStaticScore(g, p, eval);
         double initialCmdEngine = commanderEngineScore(p);
         Route route = new Route(root, rootKeys, rootPriors, forcedRootKey);
         BlockProjection proj = new BlockProjection(g, p, route, rootPlans);
         p.runWithController(() -> advanceBlockCombat(g, p), proj);
+        boolean doBlkLookahead = COMBAT_LOOKAHEAD && useV9SearchFeatures() && activeRootNumPlayers <= 2;
+        if (doBlkLookahead && !g.isGameOver() && p.isInGame()) {
+            advanceAfterBlockOneCycle(g, p);
+        }
         if (route.edges.isEmpty()) return 0;
-        finishLeafAndBackup(route, g, p, eval, initialStatic, rootNnV, 1.0, -1.0, initialCmdEngine, 0.0);
+        finishLeafAndBackup(route, g, p, eval, initialStatic, rootNnV, doBlkLookahead ? 0.0 : 1.0, -1.0, initialCmdEngine, 0.0);
         return route.edges.size();
     }
 
@@ -1426,7 +1786,7 @@ public final class AlphaZeroMcts {
         determinizeRollout(g, sim.getGameCopier(), live, new Random(seed ^ 0x491dab13L));
         g.AI_TIMEOUT = 2;
         GameStateEvaluator eval = new GameStateEvaluator();
-        int initialStatic = eval.searchStaticScore(g, p).value;
+        int initialStatic = adjustedStaticScore(g, p, eval);
         double initialHold = EdhFeatures.counterHoldReadiness(p);
         double initialCmdEngine = commanderEngineScore(p);
 
@@ -1490,7 +1850,7 @@ public final class AlphaZeroMcts {
         g.AI_TIMEOUT = 2;
 
         GameStateEvaluator eval = new GameStateEvaluator();
-        int initialStatic = eval.searchStaticScore(g, p).value;
+        int initialStatic = adjustedStaticScore(g, p, eval);
         double initialHold = EdhFeatures.counterHoldReadiness(p);
         double initialCmdEngine = commanderEngineScore(p);
         Route route = new Route(root, rootKeys, rootPriors, forcedRootKey, rootBeamTargets);
@@ -1535,7 +1895,7 @@ public final class AlphaZeroMcts {
         g.AI_TIMEOUT = 2;
 
         GameStateEvaluator eval = new GameStateEvaluator();
-        int initialStatic = eval.searchStaticScore(g, p).value;
+        int initialStatic = adjustedStaticScore(g, p, eval);
         double initialHold = EdhFeatures.counterHoldReadiness(p);
         double initialCmdEngine = commanderEngineScore(p);
         Route route = new Route(root, rootKeys, rootPriors, forcedRootKey, rootBeamTargets);
@@ -1619,7 +1979,7 @@ public final class AlphaZeroMcts {
             return 0;
         }
         GameStateEvaluator eval = new GameStateEvaluator();
-        int initialStatic = eval.searchStaticScore(g, p).value;
+        int initialStatic = adjustedStaticScore(g, p, eval);
         double initialHold = EdhFeatures.counterHoldReadiness(p);
         double initialCmdEngine = commanderEngineScore(p);
 
@@ -1749,7 +2109,7 @@ public final class AlphaZeroMcts {
             targetEntities.add(m.targetEntity);
             groupIds.add(m.groupId);
         }
-        int budget = isOwnStack ? OWN_STACK_SIMS : STACK_SIMS;
+        int budget = throttleSimsByGameClock(isOwnStack ? OWN_STACK_SIMS : STACK_SIMS);
         if (budget <= 0 || actorSeat < 0 || actorSeat >= 4) {
             return AlphaZeroDriver.pickPolicyOnly(p, obs, fs, offsets, targetSeats, targetEntities, groupIds, "priority");
         }
@@ -1797,7 +2157,7 @@ public final class AlphaZeroMcts {
         long beforeFp = AUDIT ? fingerprint(g) : 0L;
         Random saved = MyRandom.getRandom();
         int surfType = isOwnStack ? 4 : 3;
-        beginRootSearchContext(enc, true);
+        beginRootSearchContext(g, enc, true);
         try {
             if (USE_GUMBEL) {
                 double[] gumbel = sampleGumbelNoise(br.choices().size());
@@ -1868,7 +2228,8 @@ public final class AlphaZeroMcts {
             targetEntities.add(m.targetEntity);
             groupIds.add(m.groupId);
         }
-        if (END_STEP_SIMS <= 0 || actorSeat < 0 || actorSeat >= 4) {
+        int endStepBudget = throttleSimsByGameClock(END_STEP_SIMS);
+        if (endStepBudget <= 0 || actorSeat < 0 || actorSeat >= 4) {
             return AlphaZeroDriver.pickPolicyOnly(p, obs, fs, offsets, targetSeats, targetEntities, groupIds, "priority");
         }
         if (turn != endStepTurn[actorSeat]) {
@@ -1910,13 +2271,13 @@ public final class AlphaZeroMcts {
         long start = System.nanoTime();
         long beforeFp = AUDIT ? fingerprint(g) : 0L;
         Random saved = MyRandom.getRandom();
-        beginRootSearchContext(enc, true);
+        beginRootSearchContext(g, enc, true);
         try {
             if (USE_GUMBEL) {
                 double[] gumbel = sampleGumbelNoise(br.choices().size());
                 double vRoot = rootValueBaseline(nnV);
                 List<Integer> finalists = runGumbelSequentialHalving(
-                    br.choices(), br.exploreLogProbs(), gumbel, root, END_STEP_SIMS, Math.min(6, GUMBEL_MAX_ACTIONS), vRoot, salt,
+                    br.choices(), br.exploreLogProbs(), gumbel, root, endStepBudget, Math.min(6, GUMBEL_MAX_ACTIONS), vRoot, salt,
                     (simSeed, forcedKey) -> {
                         endStepTrials++;
                         try {
@@ -1936,7 +2297,7 @@ public final class AlphaZeroMcts {
                 return finalizeGumbelRoot(actorSeat, turn, "priority", obs, live, fs, offsets, targetSeats, targetEntities, groupIds, br.choices(), root, br.trueLogProbs(), truePriorProbs, br.truePriorProbs(), gumbel, finalists, nnV, priorBest, 5);
             } else {
                 Map<String, Double> noisyPriors = buildRootPriors(br.choices());
-                for (int i = 0; i < END_STEP_SIMS; i++) {
+                for (int i = 0; i < endStepBudget; i++) {
                     long simSeed = gameSeed ^ salt ^ ((i / 2L) * 0x632be59bd9b4e019L);
                     MyRandom.setRandom(new Random(simSeed));
                     endStepTrials++;
@@ -1979,7 +2340,7 @@ public final class AlphaZeroMcts {
             targetEntities.add(m.targetEntity);
             groupIds.add(m.groupId);
         }
-        int budget = isUpkeep ? UPKEEP_SIMS : COMBAT_BEGIN_SIMS;
+        int budget = throttleSimsByGameClock(isUpkeep ? UPKEEP_SIMS : COMBAT_BEGIN_SIMS);
         if (budget <= 0 || actorSeat < 0 || actorSeat >= 4) {
             return AlphaZeroDriver.pickPolicyOnly(p, obs, fs, offsets, targetSeats, targetEntities, groupIds, "priority");
         }
@@ -2028,7 +2389,7 @@ public final class AlphaZeroMcts {
         long beforeFp = AUDIT ? fingerprint(g) : 0L;
         Random saved = MyRandom.getRandom();
         int surfType = isUpkeep ? 6 : 7;
-        beginRootSearchContext(enc, true);
+        beginRootSearchContext(g, enc, true);
         try {
             if (USE_GUMBEL) {
                 double[] gumbel = sampleGumbelNoise(br.choices().size());
@@ -2146,7 +2507,7 @@ public final class AlphaZeroMcts {
             }
         }
 
-        // V8 Pillar 2.1: Zero-Quota Trivial Move Bypass (including clear non-fetch land drops)
+        // V8 Pillar 2.1 + V9 Hazard Guard: Zero-Quota Trivial Move Bypass (blocked when opp holds open mana or lethal/2-turn clock!)
         boolean greedyMode = AlphaZeroDriver.isGreedyMode();
         if (TRIVIAL_MAX_PRIOR < 1.0) {
             double effTrivialCap = greedyMode ? Math.max(TRIVIAL_MAX_PRIOR, 0.96) : TRIVIAL_MAX_PRIOR;
@@ -2156,9 +2517,14 @@ public final class AlphaZeroMcts {
                 && maxPrior >= 0.55 && (maxPrior - secondPrior) >= 0.20;
             boolean trivialFork = (maxPrior > effTrivialCap) || (nonLandNonPassCount < 2) || clearPlainLand;
             if (trivialFork) {
-                trivialBypassed++;
-                return AlphaZeroDriver.pickPolicyOnlyPrecomputed(
-                    p, obs, fs, offsets, targetSeats, targetEntities, groupIds, "priority", truePriorProbs, sampleProbs, nnV);
+                boolean guarded = !clearPlainLand && nonLandNonPassCount >= 1 && hasTrivialBypassHazard(g, p);
+                if (guarded) {
+                    trivialBypassGuarded++;
+                } else {
+                    trivialBypassed++;
+                    return AlphaZeroDriver.pickPolicyOnlyPrecomputed(
+                        p, obs, fs, offsets, targetSeats, targetEntities, groupIds, "priority", truePriorProbs, sampleProbs, nnV);
+                }
             }
         }
 
@@ -2186,6 +2552,21 @@ public final class AlphaZeroMcts {
                 || AlphaZeroDriver.currentRng().nextDouble() < PLAYOUT_CAP_FULL_PROB;
         }
 
+        boolean isMain1 = g.getPhaseHandler().getPhase() == PhaseType.MAIN1;
+        int simBudget = fullCap ? MAIN_SIMS : Math.max(4, Math.min(MAIN_SIMS, PLAYOUT_CAP_FAST_SIMS));
+        if (fullCap && ADAPTIVE_SIMS && ADAPTIVE_MAX_SIMS > simBudget) {
+            double[][] beliefProbs = (enc != null && enc.v5 != null) ? enc.v5.oppBeliefProbs : null;
+            double maxIntBelief = maxOppInteractionBelief(beliefProbs);
+            if (priorEntropy >= 1.25 || maxIntBelief >= 0.50) {
+                simBudget = Math.min(ADAPTIVE_MAX_SIMS, (int) Math.round(simBudget * 1.5));
+            }
+        }
+        simBudget = throttleSimsByGameClock(simBudget);
+        if (simBudget <= 0) {
+            return AlphaZeroDriver.pickPolicyOnlyPrecomputed(
+                p, obs, fs, offsets, targetSeats, targetEntities, groupIds, "priority", truePriorProbs, sampleProbs, nnV);
+        }
+
         if (!QUOTA_FULL_CAP_ONLY || fullCap) {
             mainTurnUses[actorSeat]++;
         }
@@ -2197,21 +2578,12 @@ public final class AlphaZeroMcts {
         for (Choice c : br.choices()) keys.add(c.key());
 
         Node root = new Node();
-        boolean isMain1 = g.getPhaseHandler().getPhase() == PhaseType.MAIN1;
-        int simBudget = fullCap ? MAIN_SIMS : Math.max(4, Math.min(MAIN_SIMS, PLAYOUT_CAP_FAST_SIMS));
-        if (fullCap && ADAPTIVE_SIMS && ADAPTIVE_MAX_SIMS > simBudget) {
-            double[][] beliefProbs = (enc != null && enc.v5 != null) ? enc.v5.oppBeliefProbs : null;
-            double maxIntBelief = maxOppInteractionBelief(beliefProbs);
-            if (priorEntropy >= 1.25 || maxIntBelief >= 0.50) {
-                simBudget = Math.min(ADAPTIVE_MAX_SIMS, (int) Math.round(simBudget * 1.5));
-            }
-        }
         int maxAct = fullCap ? GUMBEL_MAX_ACTIONS : Math.min(4, GUMBEL_MAX_ACTIONS);
         long salt = (long) mainWindows * 0x9E3779B97F4A7C15L;
         long start = System.nanoTime();
         long beforeFp = AUDIT ? fingerprint(g) : 0L;
         Random saved = MyRandom.getRandom();
-        beginRootSearchContext(enc, fullCap);
+        beginRootSearchContext(g, enc, fullCap);
         try {
             if (USE_GUMBEL) {
                 double[] gumbel = sampleGumbelNoise(br.choices().size());
@@ -2294,7 +2666,8 @@ public final class AlphaZeroMcts {
         }
         List<Double> offsets = Collections.nCopies(plans.size(), 0.0);
 
-        if (ATTACK_SIMS <= 0 || g.isSimulationCopy() || actorSeat < 0 || actorSeat >= 4
+        int attackBudget = throttleSimsByGameClock(ATTACK_SIMS);
+        if (attackBudget <= 0 || g.isSimulationCopy() || actorSeat < 0 || actorSeat >= 4
             || !isSupportedPlayerCount(g) || g.getPlayers().size() < 2
             || !g.getPhaseHandler().isPlayerTurn(p)) {
             return AlphaZeroDriver.pickPolicyOnly(p, obs, fs, offsets, targetSeats, targetEntities, groupIds, "attack");
@@ -2334,13 +2707,13 @@ public final class AlphaZeroMcts {
         long start = System.nanoTime();
         long beforeFp = AUDIT ? fingerprint(g) : 0L;
         Random saved = MyRandom.getRandom();
-        beginRootSearchContext(enc, true);
+        beginRootSearchContext(g, enc, true);
         try {
             if (USE_GUMBEL) {
                 double[] gumbel = sampleGumbelNoise(choices.size());
                 double vRoot = rootValueBaseline(nnV);
                 List<Integer> finalists = runGumbelSequentialHalving(
-                    choices, exploreLogProbs, gumbel, root, ATTACK_SIMS, Math.min(6, GUMBEL_MAX_ACTIONS), vRoot, salt,
+                    choices, exploreLogProbs, gumbel, root, attackBudget, Math.min(6, GUMBEL_MAX_ACTIONS), vRoot, salt,
                     (simSeed, forcedKey) -> {
                         atkTrials++;
                         try {
@@ -2360,7 +2733,7 @@ public final class AlphaZeroMcts {
                 return finalizeGumbelRoot(actorSeat, turn, "attack", obs, null, fs, offsets, targetSeats, targetEntities, groupIds, choices, root, trueLogProbs, truePriorProbs, truePriorProbs, gumbel, finalists, nnV, priorBest, 1);
             } else {
                 Map<String, Double> noisyPriors = buildRootPriors(choices);
-                for (int i = 0; i < ATTACK_SIMS; i++) {
+                for (int i = 0; i < attackBudget; i++) {
                     long simSeed = gameSeed ^ salt ^ ((i / 2L) * 0x632be59bd9b4e019L);
                     MyRandom.setRandom(new Random(simSeed));
                     atkTrials++;
@@ -2400,7 +2773,8 @@ public final class AlphaZeroMcts {
         }
         List<Double> offsets = Collections.nCopies(plans.size(), 0.0);
 
-        if (BLOCK_SIMS <= 0 || g.isSimulationCopy() || actorSeat < 0 || actorSeat >= 4
+        int blockBudget = throttleSimsByGameClock(BLOCK_SIMS);
+        if (blockBudget <= 0 || g.isSimulationCopy() || actorSeat < 0 || actorSeat >= 4
             || !isSupportedPlayerCount(g) || g.getPlayers().size() < 2
             || g.getPhaseHandler().isPlayerTurn(p)
             || !g.getPhaseHandler().is(PhaseType.COMBAT_DECLARE_BLOCKERS)) {
@@ -2441,13 +2815,13 @@ public final class AlphaZeroMcts {
         long start = System.nanoTime();
         long beforeFp = AUDIT ? fingerprint(g) : 0L;
         Random saved = MyRandom.getRandom();
-        beginRootSearchContext(enc, true);
+        beginRootSearchContext(g, enc, true);
         try {
             if (USE_GUMBEL) {
                 double[] gumbel = sampleGumbelNoise(choices.size());
                 double vRoot = rootValueBaseline(nnV);
                 List<Integer> finalists = runGumbelSequentialHalving(
-                    choices, exploreLogProbs, gumbel, root, BLOCK_SIMS, Math.min(6, GUMBEL_MAX_ACTIONS), vRoot, salt,
+                    choices, exploreLogProbs, gumbel, root, blockBudget, Math.min(6, GUMBEL_MAX_ACTIONS), vRoot, salt,
                     (simSeed, forcedKey) -> {
                         blkTrials++;
                         try {
@@ -2467,7 +2841,7 @@ public final class AlphaZeroMcts {
                 return finalizeGumbelRoot(actorSeat, turn, "block", obs, null, fs, offsets, targetSeats, targetEntities, groupIds, choices, root, trueLogProbs, truePriorProbs, truePriorProbs, gumbel, finalists, nnV, priorBest, 2);
             } else {
                 Map<String, Double> noisyPriors = buildRootPriors(choices);
-                for (int i = 0; i < BLOCK_SIMS; i++) {
+                for (int i = 0; i < blockBudget; i++) {
                     long simSeed = gameSeed ^ salt ^ ((i / 2L) * 0x632be59bd9b4e019L);
                     MyRandom.setRandom(new Random(simSeed));
                     blkTrials++;
@@ -2857,7 +3231,12 @@ public final class AlphaZeroMcts {
     }
 
     private static double rootValueBaseline(double nnV) {
-        // Both staticVal and nnDelta in evaluateLeaf are root-relative improvements centered at 0.0
+        // Static score and nnDelta are centered at 0.0; when V9 LEAF_ABS_WEIGHT > 0, the root leaf evaluates to
+        // activeRootEffNnW * LEAF_ABS_WEIGHT * clamp(nnV, -1, 1).
+        double effLeafAbsW = useV9SearchFeatures() ? LEAF_ABS_WEIGHT : 0.0;
+        if (effLeafAbsW > 0.0 && activeRootEffNnW > 0.0) {
+            return activeRootEffNnW * effLeafAbsW * Math.max(-1.0, Math.min(1.0, nnV));
+        }
         return 0.0;
     }
 

@@ -43,3 +43,7 @@ checkpoints/oracle_text_dense32_int8.bin
 Thumbs.db
 .vscode/
 .idea/
+rust/*/target/
+*.azbin
+*.azbin.gz
+*.dSYM/

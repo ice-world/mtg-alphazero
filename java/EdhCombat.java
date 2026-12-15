@@ -6,22 +6,32 @@ import forge.game.combat.Combat;
 import forge.game.combat.CombatUtil;
 import forge.game.keyword.Keyword;
 import forge.game.player.Player;
+import forge.game.zone.ZoneType;
 import java.util.*;
 
 /**
- * Generates rich tactical Commander attack/block plans using strictly player-visible battlefield info:
- * - Attack: per-opponent (careful / all-out / evasive-safe), multi-opponent split-safe,
- *   split-lethal-plus-poke, and Planeswalker attack plans.
- * - Block: keyword-aware preserve, multi-blocker gang-block kill, gang-block + chump-lethal,
- *   chump-lethal (incl. 21 cmd dmg), block-biggest, and menace-aware full-block.
- * Encodes each plan into the shared 44-dim action space + target seat + target entity.
+ * Generates rich tactical 2-4P attack/block plans using strictly player-visible battlefield info:
+ * - Structured Anchors: careful / all-out / evasive-safe / crackback-hold / multi-opp split / PW / Battle attacks;
+ *   preserve / gang-block-kill / gang+chump-lethal / chump-lethal / block-biggest / full-block defenses.
+ * - V9 Autoregressive Combat Proposal: reuses OnnxV5Net `ArPointer` to sequentially assign attackers/blockers
+ *   and propose 4 diverse custom combat plans (< 1.5ms), merged & deduplicated with structured anchors for Gumbel MCTS!
+ * - Optional `-Daz.combat.disableNative=true` removes Forge `native` combat delegation once explicit plans exist.
+ * Encodes each plan into the shared V9 62-dim action space + target seat + target entity.
  */
 public final class EdhCombat {
+    private static final boolean DISABLE_NATIVE = Boolean.parseBoolean(
+        System.getProperty("az.combat.disableNative", "false"));
+    private static final boolean AR_PROPOSAL_ENABLED = Boolean.parseBoolean(
+        System.getProperty("az.combat.arProposal", "true"));
+    private static final int AR_PROPOSAL_COUNT = Integer.getInteger("az.combat.arProposalCount", 4);
+
     public static final class Plan {
         public final List<CombatMapAnswer.Assignment> map = new ArrayList<>();
-        public final double[] f = new double[EdhFeatures.V5_ACTION_DIM];
+        public final double[] f = new double[EdhFeatures.V9_ACTION_DIM];
         public int targetSeat = -1;
         public int targetEntity = -1;
+        public boolean isNative = false;
+        public boolean isArProposal = false;
 
         public Plan() {
             f[31] = 1.0; // surface_is_combat
@@ -68,7 +78,6 @@ public final class EdhCombat {
         boolean atkFirst = hasFirstOrDouble(atk);
         for (Card blk : defender.getCreaturesInPlay()) {
             if (!CombatUtil.canBlock(atk, blk)) continue;
-            // If attacker has first strike (and blocker doesn't) and attacker kills blocker first, attacker survives 1v1
             if (atkFirst && !hasFirstOrDouble(blk) && oneKillsOther(atk, blk)) continue;
             if (oneKillsOther(blk, atk)) return true;
         }
@@ -88,6 +97,84 @@ public final class EdhCombat {
         if (!EdhFeatures.commanderDamageEnabled(target.getGame())) return 0;
         Card realCmd = c.getRealCommander();
         return Math.max(target.getCommanderDamage(c), realCmd != null ? target.getCommanderDamage(realCmd) : 0);
+    }
+
+    /** Compute V9 combat action channels `f[58..61]` for any attack or block plan. */
+    private static void populateV9CombatFeatures(Plan plan, Player p, Combat combat, boolean attacking) {
+        if (plan == null || plan.f.length < EdhFeatures.V9_ACTION_DIM || p == null || p.getGame() == null) return;
+        if (plan.isNative) return;
+
+        // Check if relevant opponent holds >= 2 open mana & >= 1 card in hand (instant trap / Wandering Emperor signal!)
+        boolean oppOpenTrap = false;
+        if (!plan.map.isEmpty()) {
+            for (Player opp : p.getOpponents()) {
+                if (opp == null || opp.hasLost() || !opp.isInGame()) continue;
+                if (!opp.getCardsIn(ZoneType.Hand).isEmpty() && EdhFeatures.trueAvailableMana(opp) >= 2) {
+                    oppOpenTrap = true;
+                    break;
+                }
+            }
+        }
+        plan.f[61] = oppOpenTrap ? 1.0 : 0.0;
+
+        if (attacking) {
+            Set<Integer> tappedAttackers = new HashSet<>();
+            Map<Integer, Integer> pwDmg = new HashMap<>();
+            for (CombatMapAnswer.Assignment a : plan.map) {
+                Card c = p.getGame().findById(a.left.entity);
+                if (c != null) {
+                    if (!c.hasKeyword(Keyword.VIGILANCE)) tappedAttackers.add(c.getId());
+                    if (!a.right.isPlayer) {
+                        Card tgt = p.getGame().findById(a.right.entity);
+                        if (tgt != null && tgt.isPlaneswalker()) {
+                            pwDmg.merge(tgt.getId(), combatDamageOf(c), Integer::sum);
+                        }
+                    }
+                }
+            }
+            // Estimate crackback survival margin using remaining untapped creatures vs opponents' total creature power
+            int oppTotalPow = 0;
+            int maxOppThreat = 0;
+            for (Player opp : p.getOpponents()) {
+                if (opp == null || opp.hasLost() || !opp.isInGame()) continue;
+                for (Card oc : opp.getCreaturesInPlay()) {
+                    int op = combatDamageOf(oc);
+                    oppTotalPow += op;
+                    if (op > maxOppThreat) maxOppThreat = op;
+                }
+            }
+            int stayBackAbsorb = 0;
+            for (Card mine : p.getCreaturesInPlay()) {
+                if (mine.isTapped() || tappedAttackers.contains(mine.getId())) continue;
+                stayBackAbsorb += Math.max(mine.getNetToughness(), Math.min(maxOppThreat, 3));
+            }
+            int estCrackback = Math.max(0, oppTotalPow - stayBackAbsorb);
+            int life = Math.max(1, p.getLife());
+            plan.f[58] = Math.max(-1.0, Math.min(1.0, (p.getLife() - estCrackback) / (double) life));
+
+            boolean killsPw = false;
+            for (Map.Entry<Integer, Integer> e : pwDmg.entrySet()) {
+                Card pw = p.getGame().findById(e.getKey());
+                if (pw != null && e.getValue() >= Math.max(1, pw.getCurrentLoyalty())) {
+                    killsPw = true;
+                    break;
+                }
+            }
+            plan.f[59] = killsPw ? 1.0 : 0.0;
+            plan.f[60] = 0.0;
+        } else {
+            plan.f[58] = 0.0;
+            plan.f[59] = 0.0;
+            boolean usesFodder = false;
+            for (CombatMapAnswer.Assignment a : plan.map) {
+                Card blk = p.getGame().findById(a.left.entity);
+                if (blk != null && EdhFeatures.isSacOrDeathValueCard(blk, p)) {
+                    usesFodder = true;
+                    break;
+                }
+            }
+            plan.f[60] = usesFodder ? 1.0 : 0.0;
+        }
     }
 
     private static Plan attackSinglePlayer(Player p, Player target, EdhFeatures.Observation obs, int mode) {
@@ -127,12 +214,66 @@ public final class EdhCombat {
         return plan;
     }
 
+    /** V9 Anchor: Crackback-Hold attack — holds back enough blockers to survive opponent's crackback while attacking with surplus/vigilance/evasive creatures! */
+    private static Plan attackCrackbackHold(Player p, Player target, EdhFeatures.Observation obs) {
+        Plan plan = new Plan();
+        plan.targetSeat = EdhFeatures.relSeat(p, target);
+        int oppPow = 0;
+        for (Player opp : p.getOpponents()) {
+            if (opp == null || opp.hasLost() || !opp.isInGame()) continue;
+            for (Card oc : opp.getCreaturesInPlay()) oppPow += combatDamageOf(oc);
+        }
+        if (oppPow <= 0 || oppPow < p.getLife() / 2) return plan;
+
+        List<Card> candidates = new ArrayList<>();
+        for (Card c : p.getCreaturesInPlay()) {
+            if (CombatUtil.canAttack(c, target) && c.getNetPower() > 0) candidates.add(c);
+        }
+        if (candidates.size() < 2) return plan;
+
+        // Sort best attackers first: vigilance, evasive/unblockable, high power, low toughness
+        candidates.sort((a, b) -> {
+            int sa = (a.hasKeyword(Keyword.VIGILANCE) ? 100 : 0) + (!attackerBlockableBy(a, target) ? 40 : 0) + combatDamageOf(a) * 5 - a.getNetToughness() * 3;
+            int sb = (b.hasKeyword(Keyword.VIGILANCE) ? 100 : 0) + (!attackerBlockableBy(b, target) ? 40 : 0) + combatDamageOf(b) * 5 - b.getNetToughness() * 3;
+            return Integer.compare(sb, sa);
+        });
+
+        // Reserve blockers from the tail (highest toughness / non-vigilance) until crackback is non-lethal
+        int needBlockers = Math.min(candidates.size() - 1, Math.max(1, (oppPow - Math.max(0, p.getLife() - 3)) / 3));
+        Set<Integer> holdIds = new HashSet<>();
+        for (int i = candidates.size() - 1; i >= 0 && holdIds.size() < needBlockers; i--) {
+            Card c = candidates.get(i);
+            if (!c.hasKeyword(Keyword.VIGILANCE)) holdIds.add(c.getId());
+        }
+
+        int power = 0, exposed = 0, safePower = 0;
+        for (Card c : candidates) {
+            if (holdIds.contains(c.getId())) continue;
+            boolean blockable = attackerBlockableBy(c, target);
+            boolean dangerous = blockable && attackerEndangeredBy(c, target);
+            plan.map.add(new CombatMapAnswer.Assignment(ref(c, p), ref(target, p)));
+            int dmg = combatDamageOf(c);
+            power += dmg;
+            if (!blockable) safePower += dmg;
+            if (dangerous) exposed += Math.max(1, c.getCMC());
+        }
+        int targetStart = EdhFeatures.startingLife(target);
+        plan.f[18] = scale(power);
+        plan.f[19] = scale(exposed);
+        plan.f[20] = scale(safePower);
+        plan.f[21] = Math.max(0, targetStart - target.getLife()) / (double) targetStart;
+        plan.f[22] = safePower >= target.getLife() ? 1.0 : 0.0;
+        plan.f[38] = EdhFeatures.isThreatLeader(p, target, obs) ? 1.0 : 0.0;
+        plan.f[42] = 1.0; // tactical crackback-hold plan
+        plan.f[43] = safePower >= target.getLife() ? 1.0 : 0.25;
+        return plan;
+    }
+
     /** Multi-opponent split attack: send each attacker to its best safe/unblockable opponent target. */
     private static Plan attackSplitSafe(Player p, List<Player> defenders, EdhFeatures.Observation obs, boolean lethalFocus) {
         Plan plan = new Plan();
         if (defenders.size() < 2) return plan;
 
-        // Rank defenders: lethal-vulnerable or threat-leader first
         List<Player> ranked = new ArrayList<>(defenders);
         ranked.sort((a, b) -> {
             int sa = (EdhFeatures.isThreatLeader(p, a, obs) ? 40 : 0) + Math.max(0, EdhFeatures.startingLife(a) - a.getLife());
@@ -166,7 +307,6 @@ public final class EdhCombat {
                 if (dangerous && !lethalFocus) continue;
                 int already = assignedDmg.getOrDefault(d, 0);
                 int remLife = d.getLife() - already;
-                // Avoid massive overkill on a player already dead to safe damage when another opponent is alive
                 if (remLife <= 0 && !blockable) continue;
                 boolean cmdLethalHit = cmdDmgOn && c.isCommander() && (commanderDamageTo(d, c) + dmg >= 21);
                 int dStart = EdhFeatures.startingLife(d);
@@ -198,7 +338,6 @@ public final class EdhCombat {
             }
             if (bestDangerous) exposed += Math.max(1, c.getCMC());
         }
-        // Only emit as split plan if it actually splits across >= 2 opponents
         if (hitPlayers.size() < 2) {
             plan.map.clear();
             return plan;
@@ -215,12 +354,12 @@ public final class EdhCombat {
         plan.f[21] = primaryTarget != null ? Math.max(0, pStart - primaryTarget.getLife()) / (double) pStart : 0.0;
         plan.f[22] = anyLethal ? 1.0 : 0.0;
         plan.f[38] = primaryTarget != null && EdhFeatures.isThreatLeader(p, primaryTarget, obs) ? 1.0 : 0.0;
-        plan.f[42] = 1.0; // tactical split-attack
+        plan.f[42] = 1.0;
         plan.f[43] = anyLethal ? 1.0 : 0.5;
         return plan;
     }
 
-    /** Focused safe attack plan to kill/pressure an opponent's Planeswalker. */
+    /** Focused safe attack plan to kill/pressure an opponent's Planeswalker (+ send excess to face!). */
     private static Plan attackPlaneswalker(Player p, Card pw, EdhFeatures.Observation obs) {
         Plan plan = new Plan();
         Player controller = pw.getController();
@@ -240,22 +379,28 @@ public final class EdhCombat {
             boolean blockable = attackerBlockableBy(c, controller);
             boolean dangerous = blockable && attackerEndangeredBy(c, controller);
             if (dangerous) continue;
-            plan.map.add(new CombatMapAnswer.Assignment(ref(c, p), ref(pw, p)));
             int dmg = combatDamageOf(c);
-            committed += dmg;
-            if (!blockable) safePower += dmg;
-            if (committed >= loyalty + 2) break;
+            if (committed < loyalty + 2) {
+                plan.map.add(new CombatMapAnswer.Assignment(ref(c, p), ref(pw, p)));
+                committed += dmg;
+                if (!blockable) safePower += dmg;
+            } else if (CombatUtil.canAttack(c, controller)) {
+                // Send remaining safe attackers at the opponent's face!
+                plan.map.add(new CombatMapAnswer.Assignment(ref(c, p), ref(controller, p)));
+                committed += dmg;
+                if (!blockable) safePower += dmg;
+            }
         }
         plan.f[18] = scale(committed);
         plan.f[19] = scale(exposed);
         plan.f[20] = scale(safePower);
         plan.f[38] = EdhFeatures.isThreatLeader(p, controller, obs) ? 1.0 : 0.0;
-        plan.f[42] = 1.0; // tactical planeswalker attack
+        plan.f[42] = 1.0;
         plan.f[43] = committed >= loyalty ? 1.0 : 0.5;
         return plan;
     }
 
-    /** Focused attack plan to defeat/flip a Battle Siege protected by an opponent (incl. own Invasion of Ikoria). */
+    /** Focused attack plan to defeat/flip a Battle Siege protected by an opponent. */
     private static Plan attackBattle(Player p, Card battle, EdhFeatures.Observation obs) {
         Plan plan = new Plan();
         Player protector = battle.getProtectingPlayer();
@@ -286,9 +431,9 @@ public final class EdhCombat {
         plan.f[19] = scale(exposed);
         plan.f[20] = scale(safePower);
         plan.f[38] = EdhFeatures.isThreatLeader(p, protector, obs) ? 1.0 : 0.0;
-        plan.f[42] = 1.0; // tactical battle attack
+        plan.f[42] = 1.0;
         plan.f[43] = committed >= defense ? 1.0 : 0.5;
-        plan.f[49] = 1.0; // V5 is_battle_attack
+        plan.f[49] = 1.0;
         return plan;
     }
 
@@ -300,15 +445,7 @@ public final class EdhCombat {
         return v;
     }
 
-    /**
-     * Generate Commander-aware tactical blocking plans (with multi-blocker gang-blocks & menace awareness):
-     *   mode 0: preserve (strictly safe/favorable 1v1 free-kills or positive trades)
-     *   mode 1: gang_block_kill (multi-blocker 2v1/3v1 gang-blocks to kill commanders/threats + favorable 1v1)
-     *   mode 2: gang_block_plus_chump_lethal (gang-block kills + chump remaining lethal/21-cmd-dmg threats)
-     *   mode 3: chump_lethal (favorable 1v1 + chump lethal/21-cmd-dmg)
-     *   mode 4: block_biggest (favorable 1v1 + cheap chumps on commanders or >=4-power threats)
-     *   mode 5: full_block (menace-aware maximize damage prevented)
-     */
+    /** Generate tactical blocking plans (modes 0..5). */
     private static Plan block(Player p, Combat combat, EdhFeatures.Observation obs, int mode) {
         List<Card> threats = new ArrayList<>();
         int totalIncoming = 0;
@@ -354,7 +491,6 @@ public final class EdhCombat {
             }
             if (avail.isEmpty() || (menace && avail.size() < 2)) continue;
 
-            // 1. Try 1v1 block first (only legal if attacker does NOT have Menace)
             Card bestSingle = null;
             int bestSingleScore = Integer.MIN_VALUE;
             boolean singleKills = false;
@@ -365,14 +501,15 @@ public final class EdhCombat {
                     boolean bKillsA = oneKillsOther(b, a);
                     boolean aKillsB = oneKillsOther(a, b) && !(bFirst && !atkFirst && bKillsA);
                     if (atkFirst && !bFirst && aKillsB) bKillsA = false;
+                    boolean sacFodder = EdhFeatures.isSacOrDeathValueCard(b, p);
 
-                    if (aKillsB && !bKillsA) {
+                    if (aKillsB && !bKillsA && !sacFodder) {
                         if (mode == 0 || mode == 1) continue;
                         if ((mode == 2 || mode == 3) && !lethalLife && !lethalCmd) continue;
                         if (mode == 4 && !lethalLife && !lethalCmd && !(a.isCommander() || atkDmg >= 4)) continue;
                         if (mode == 4 && b.isCommander() && !lethalLife && !lethalCmd) continue;
                     }
-                    int score = (aKillsB ? -2 * cardValue(b) : 14) + (bKillsA ? cardValue(a) + 8 : 0);
+                    int score = (aKillsB ? (sacFodder ? 4 : -2 * cardValue(b)) : 14) + (bKillsA ? cardValue(a) + 8 : 0);
                     if (trample && !bKillsA) score -= Math.max(0, atkDmg - b.getNetToughness());
                     if (score > bestSingleScore) {
                         bestSingleScore = score;
@@ -383,8 +520,7 @@ public final class EdhCombat {
                 }
             }
 
-            // If we found a clean favorable 1v1 (blocker survives or kills attacker cleanly), take it!
-            if (bestSingle != null && (!singleDies || singleKills)) {
+            if (bestSingle != null && (!singleDies || singleKills || EdhFeatures.isSacOrDeathValueCard(bestSingle, p))) {
                 used.add(bestSingle);
                 plan.map.add(new CombatMapAnswer.Assignment(ref(bestSingle, p), ref(a, p)));
                 int dmgBlocked = trample ? Math.min(atkDmg, Math.max(0, bestSingle.getNetToughness())) : atkDmg;
@@ -395,9 +531,7 @@ public final class EdhCombat {
                 continue;
             }
 
-            // 2. Multi-blocker Gang-Block (2v1 or 3v1) to kill big threats/commanders or legally block Menace!
             if (allowGang && avail.size() >= 2 && !a.hasKeyword(Keyword.INDESTRUCTIBLE)) {
-                // Sort blockers cheapest-first so we sacrifice tokens/fodder before valuable pieces
                 avail.sort(Comparator.comparingInt(EdhCombat::cardValue).thenComparingInt(Card::getId));
                 List<Card> gang = new ArrayList<>();
                 int sumPow = 0;
@@ -410,7 +544,8 @@ public final class EdhCombat {
                     gang.add(b);
                     int bt = Math.max(1, b.getNetToughness() - b.getDamage());
                     sumTough += bt;
-                    boolean diesToFirstStrike = atkFirst && !hasFirstOrDouble(b) && (a.hasKeyword(Keyword.DEATHTOUCH) ? firstStrikeRemDmg > 0 : firstStrikeRemDmg >= bt);
+                    boolean diesToFirstStrike = atkFirst && !hasFirstOrDouble(b)
+                        && (a.hasKeyword(Keyword.DEATHTOUCH) ? firstStrikeRemDmg > 0 : firstStrikeRemDmg >= bt);
                     if (diesToFirstStrike) {
                         firstStrikeRemDmg = Math.max(0, firstStrikeRemDmg - (a.hasKeyword(Keyword.DEATHTOUCH) ? 1 : bt));
                     } else {
@@ -423,7 +558,6 @@ public final class EdhCombat {
 
                 boolean gangKills = gang.size() >= 2 && (sumPow >= atkTough || hasDeathtouchSurviving);
                 if (gangKills) {
-                    // Estimate worst-case blocker losses (attacker kills highest-value blockers up to atkDmg)
                     int remAtk = atkDmg;
                     int lostVal = 0;
                     int lostCmc = 0;
@@ -456,7 +590,6 @@ public final class EdhCombat {
                 }
             }
 
-            // 3. Fallback chump block (including 2-fodder Menace chump in mode 2/5 if lethal!)
             if (bestSingle != null) {
                 used.add(bestSingle);
                 plan.map.add(new CombatMapAnswer.Assignment(ref(bestSingle, p), ref(a, p)));
@@ -487,27 +620,427 @@ public final class EdhCombat {
         return plan;
     }
 
+    /**
+     * V9 Pillar 2: Autoregressive Attack Proposal using the shared `ArPointer` ONNX graph.
+     * Encodes `obs` ONCE and runs `AR_PROPOSAL_COUNT` lightweight sequential creature-assignment passes
+     * (1 greedy + K-1 Gumbel-perturbed) to discover custom split/hold-back/PW attack plans (< 1.5ms).
+     */
+    private static List<Plan> proposeArAttackPlans(
+        Player p, Combat combat, EdhFeatures.Observation obs, List<GameEntity> defenders
+    ) {
+        List<Plan> out = new ArrayList<>();
+        if (!AR_PROPOSAL_ENABLED || AR_PROPOSAL_COUNT <= 0 || defenders.isEmpty()) return out;
+        AlphaZeroNet curNet = AlphaZeroDriver.netFor(p);
+        if (curNet == null || !curNet.isV9()) return out;
+
+        List<Card> attackers = new ArrayList<>();
+        for (Card c : p.getCreaturesInPlay()) {
+            if (c.getNetPower() <= 0) continue;
+            for (GameEntity d : defenders) {
+                if (CombatUtil.canAttack(c, d)) {
+                    attackers.add(c);
+                    break;
+                }
+            }
+        }
+        if (attackers.size() < 2) return out; // Single attacker is already exhaustively covered by anchors
+        attackers.sort(Comparator.comparingInt(EdhCombat::combatDamageOf).reversed().thenComparingInt(Card::getId));
+        if (attackers.size() > 8) attackers = attackers.subList(0, 8);
+
+        AlphaZeroNet.EncodedObs enc = curNet.encodeObservation(obs);
+        Random r = AlphaZeroDriver.currentRng();
+        for (int attempt = 0; attempt < AR_PROPOSAL_COUNT; attempt++) {
+            boolean greedy = (attempt == 0);
+            float[] arCtx = null;
+            Plan plan = new Plan();
+            plan.isArProposal = true;
+            int totalPow = 0, totalExp = 0, totalSafe = 0;
+            GameEntity primaryDef = null;
+
+            for (int step = 0; step < attackers.size(); step++) {
+                Card atk = attackers.get(step);
+                int atkEnt = obs.entityIndexOf(atk);
+                int dmg = combatDamageOf(atk);
+
+                List<GameEntity> legalDefs = new ArrayList<>();
+                for (GameEntity d : defenders) {
+                    if (CombatUtil.canAttack(atk, d)) legalDefs.add(d);
+                }
+                if (legalDefs.isEmpty()) continue;
+
+                int nOpts = 1 + legalDefs.size();
+                List<double[]> fs = new ArrayList<>(nOpts);
+                List<Double> offs = new ArrayList<>(nOpts);
+                List<Integer> tSeats = new ArrayList<>(nOpts);
+                List<Integer> tEnts = new ArrayList<>(nOpts);
+
+                // Option 0: Hold Back
+                double[] fHold = new double[EdhFeatures.V9_ACTION_DIM];
+                fHold[17] = 1.0; // empty/hold
+                fHold[31] = 1.0;
+                fHold[52] = Math.min(8, step) / 8.0;
+                fs.add(fHold);
+                offs.add(0.0);
+                tSeats.add(0);
+                tEnts.add(atkEnt);
+
+                for (GameEntity d : legalDefs) {
+                    double[] fa = new double[EdhFeatures.V9_ACTION_DIM];
+                    fa[31] = 1.0;
+                    fa[52] = Math.min(8, step) / 8.0;
+                    Player defPl = d instanceof Player pl ? pl : (d instanceof Card dc ? dc.getController() : null);
+                    boolean blockable = defPl != null && attackerBlockableBy(atk, defPl);
+                    boolean dangerous = blockable && defPl != null && attackerEndangeredBy(atk, defPl);
+                    fa[18] = scale(dmg);
+                    fa[19] = dangerous ? scale(Math.max(1, atk.getCMC())) : 0.0;
+                    fa[20] = !blockable ? scale(dmg) : 0.0;
+                    if (d instanceof Card dc && dc.isPlaneswalker()) {
+                        fa[59] = dmg >= Math.max(1, dc.getCurrentLoyalty()) ? 1.0 : 0.5;
+                    } else if (d instanceof Card dc && dc.isBattle()) {
+                        fa[49] = 1.0;
+                    }
+                    fs.add(fa);
+                    offs.add(0.0);
+                    tSeats.add(defPl != null ? EdhFeatures.relSeat(p, defPl) : -1);
+                    tEnts.add(d instanceof Card dc ? obs.entityIndexOf(dc) : atkEnt);
+                }
+
+                OnnxV5Net.PointerResult pr = curNet.scorePointerStep(enc, arCtx, fs, offs, tSeats, tEnts);
+                double[] logP = AlphaZeroNet.logSoftmax(pr.logits);
+                int pick = pickGumbelArgmax(logP, greedy, r);
+                arCtx = (pick >= 0 && pick < pr.nextArCtx.length) ? pr.nextArCtx[pick] : null;
+                if (pick > 0) {
+                    GameEntity chosenDef = legalDefs.get(pick - 1);
+                    plan.map.add(new CombatMapAnswer.Assignment(ref(atk, p), ref(chosenDef, p)));
+                    if (primaryDef == null) primaryDef = chosenDef;
+                    Player defPl = chosenDef instanceof Player pl ? pl : (chosenDef instanceof Card dc ? dc.getController() : null);
+                    boolean blockable = defPl != null && attackerBlockableBy(atk, defPl);
+                    boolean dangerous = blockable && defPl != null && attackerEndangeredBy(atk, defPl);
+                    totalPow += dmg;
+                    if (!blockable) totalSafe += dmg;
+                    if (dangerous) totalExp += Math.max(1, atk.getCMC());
+                }
+            }
+            if (!plan.map.isEmpty()) {
+                Player primPl = primaryDef instanceof Player pl ? pl : (primaryDef instanceof Card dc ? dc.getController() : null);
+                int pStart = primPl != null ? EdhFeatures.startingLife(primPl) : 20;
+                plan.targetSeat = primPl != null ? EdhFeatures.relSeat(p, primPl) : -1;
+                plan.targetEntity = primaryDef instanceof Card dc ? obs.entityIndexOf(dc) : -1;
+                plan.f[18] = scale(totalPow);
+                plan.f[19] = scale(totalExp);
+                plan.f[20] = scale(totalSafe);
+                plan.f[21] = primPl != null ? Math.max(0, pStart - primPl.getLife()) / (double) pStart : 0.0;
+                plan.f[22] = (primPl != null && totalSafe >= primPl.getLife()) ? 1.0 : 0.0;
+                plan.f[38] = primPl != null && EdhFeatures.isThreatLeader(p, primPl, obs) ? 1.0 : 0.0;
+                plan.f[42] = 1.0;
+                plan.f[43] = plan.f[22];
+                out.add(plan);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * V9 Pillar 2: Autoregressive Block Proposal using the shared `ArPointer` ONNX graph.
+     * Sequentially assigns each legal blocker `{Don't Block, Block attacker_k}` with hard `CombatUtil.canBlock`
+     * masking and post-pass Menace legality validation (< 1.5ms).
+     */
+    private static List<Plan> proposeArBlockPlans(Player p, Combat combat, EdhFeatures.Observation obs) {
+        List<Plan> out = new ArrayList<>();
+        if (!AR_PROPOSAL_ENABLED || AR_PROPOSAL_COUNT <= 0) return out;
+        AlphaZeroNet curNet = AlphaZeroDriver.netFor(p);
+        if (curNet == null || !curNet.isV9()) return out;
+
+        List<Card> threats = new ArrayList<>();
+        for (Card a : combat.getAttackers()) {
+            if (combat.getDefendingPlayerRelatedTo(a) == p) threats.add(a);
+        }
+        if (threats.isEmpty()) return out;
+        threats.sort(Comparator.comparingInt(EdhCombat::combatDamageOf).reversed().thenComparingInt(Card::getId));
+        if (threats.size() > 8) threats = threats.subList(0, 8);
+
+        List<Card> blockers = new ArrayList<>();
+        for (Card b : p.getCreaturesInPlay()) {
+            for (Card a : threats) {
+                if (CombatUtil.canBlock(a, b, combat)) {
+                    blockers.add(b);
+                    break;
+                }
+            }
+        }
+        if (blockers.size() < 2) return out;
+        blockers.sort(Comparator.comparingInt(EdhCombat::cardValue).thenComparingInt(Card::getId));
+        if (blockers.size() > 8) blockers = blockers.subList(0, 8);
+
+        AlphaZeroNet.EncodedObs enc = curNet.encodeObservation(obs);
+        Random r = AlphaZeroDriver.currentRng();
+        Player activeAttacker = p.getGame().getPhaseHandler().getPlayerTurn();
+
+        for (int attempt = 0; attempt < AR_PROPOSAL_COUNT; attempt++) {
+            boolean greedy = (attempt == 0);
+            float[] arCtx = null;
+            Map<Card, List<Card>> assignedByAtk = new LinkedHashMap<>();
+
+            for (int step = 0; step < blockers.size(); step++) {
+                Card blk = blockers.get(step);
+                int blkEnt = obs.entityIndexOf(blk);
+                boolean isFodder = EdhFeatures.isSacOrDeathValueCard(blk, p);
+                List<Card> legalAtks = new ArrayList<>();
+                for (Card a : threats) {
+                    if (CombatUtil.canBlock(a, blk, combat)) legalAtks.add(a);
+                }
+                if (legalAtks.isEmpty()) continue;
+
+                int nOpts = 1 + legalAtks.size();
+                List<double[]> fs = new ArrayList<>(nOpts);
+                List<Double> offs = new ArrayList<>(nOpts);
+                List<Integer> tSeats = new ArrayList<>(nOpts);
+                List<Integer> tEnts = new ArrayList<>(nOpts);
+
+                // Option 0: Don't block
+                double[] fNo = new double[EdhFeatures.V9_ACTION_DIM];
+                fNo[17] = 1.0;
+                fNo[31] = 1.0;
+                fNo[52] = Math.min(8, step) / 8.0;
+                fs.add(fNo);
+                offs.add(0.0);
+                tSeats.add(0);
+                tEnts.add(blkEnt);
+
+                for (Card a : legalAtks) {
+                    double[] fb = new double[EdhFeatures.V9_ACTION_DIM];
+                    fb[31] = 1.0;
+                    fb[52] = Math.min(8, step) / 8.0;
+                    int atkDmg = combatDamageOf(a);
+                    int prevBlks = assignedByAtk.getOrDefault(a, Collections.emptyList()).size();
+                    boolean dies = oneKillsOther(a, blk);
+                    boolean kills = oneKillsOther(blk, a);
+                    fb[23] = prevBlks == 0 ? scale(a.hasKeyword(Keyword.TRAMPLE) ? Math.min(atkDmg, Math.max(0, blk.getNetToughness())) : atkDmg) : 0.0;
+                    fb[24] = dies ? scale(Math.max(1, blk.getCMC())) : 0.0;
+                    fb[42] = prevBlks > 0 ? 1.0 : 0.0;
+                    fb[43] = kills ? 1.0 : 0.0;
+                    fb[60] = isFodder ? 1.0 : 0.0;
+                    fs.add(fb);
+                    offs.add(0.0);
+                    tSeats.add(EdhFeatures.relSeat(p, activeAttacker));
+                    tEnts.add(obs.entityIndexOf(a));
+                }
+
+                OnnxV5Net.PointerResult pr = curNet.scorePointerStep(enc, arCtx, fs, offs, tSeats, tEnts);
+                double[] logP = AlphaZeroNet.logSoftmax(pr.logits);
+                int pick = pickGumbelArgmax(logP, greedy, r);
+                arCtx = (pick >= 0 && pick < pr.nextArCtx.length) ? pr.nextArCtx[pick] : null;
+                if (pick > 0) {
+                    Card chosenAtk = legalAtks.get(pick - 1);
+                    assignedByAtk.computeIfAbsent(chosenAtk, k -> new ArrayList<>()).add(blk);
+                }
+            }
+
+            // Build legal plan enforcing Menace (drop any 1-blocker assignment on a Menace attacker)
+            Plan plan = new Plan();
+            plan.isArProposal = true;
+            plan.targetSeat = EdhFeatures.relSeat(p, activeAttacker);
+            plan.targetEntity = obs.entityIndexOf(threats.get(0));
+            int saved = 0, sacrificed = 0, killedAtks = 0;
+            boolean usedGang = false;
+            for (Map.Entry<Card, List<Card>> e : assignedByAtk.entrySet()) {
+                Card a = e.getKey();
+                List<Card> bs = e.getValue();
+                if (a.hasKeyword(Keyword.MENACE) && bs.size() < 2) continue;
+                int sumPow = 0, sumTough = 0;
+                for (Card b : bs) {
+                    plan.map.add(new CombatMapAnswer.Assignment(ref(b, p), ref(a, p)));
+                    sumPow += combatDamageOf(b);
+                    sumTough += Math.max(0, b.getNetToughness());
+                    if (oneKillsOther(a, b)) sacrificed += Math.max(1, b.getCMC());
+                }
+                int atkDmg = combatDamageOf(a);
+                saved += a.hasKeyword(Keyword.TRAMPLE) ? Math.min(atkDmg, sumTough) : atkDmg;
+                if (sumPow >= Math.max(1, a.getNetToughness() - a.getDamage())) killedAtks++;
+                if (bs.size() >= 2) usedGang = true;
+            }
+            if (!plan.map.isEmpty()) {
+                plan.f[23] = scale(saved);
+                plan.f[24] = scale(sacrificed);
+                plan.f[38] = EdhFeatures.isThreatLeader(p, activeAttacker, obs) ? 1.0 : 0.0;
+                plan.f[42] = usedGang ? 1.0 : 0.0;
+                plan.f[43] = Math.min(4, killedAtks) / 4.0;
+                out.add(plan);
+            }
+        }
+        return out;
+    }
+
+    private static int pickGumbelArgmax(double[] logP, boolean greedy, Random r) {
+        int best = 0;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < logP.length; i++) {
+            double g = 0.0;
+            if (!greedy && r != null) {
+                double u = Math.max(1e-12, Math.min(1.0 - 1e-12, r.nextDouble()));
+                g = -Math.log(-Math.log(u));
+            }
+            double sc = logP[i] + g;
+            if (sc > bestScore) {
+                bestScore = sc;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** Convert the MCTS-winning complete combat plan into sequential per-creature `ar_steps` targets for `ArPointer` self-distillation! */
+    public static List<Map<String, Object>> buildWinningCombatArSteps(
+        Player p, Combat combat, EdhFeatures.Observation obs, Plan winningPlan, boolean attacking
+    ) {
+        List<Map<String, Object>> steps = new ArrayList<>();
+        if (p == null || combat == null || obs == null || winningPlan == null || winningPlan.isNative) return steps;
+        Map<Integer, CastPlanAnswer.Ref> chosenTargetByLeft = new HashMap<>();
+        for (CombatMapAnswer.Assignment a : winningPlan.map) {
+            chosenTargetByLeft.put(a.left.entity, a.right);
+        }
+        if (attacking) {
+            List<GameEntity> defenders = new ArrayList<>();
+            for (GameEntity d : combat.getDefenders()) {
+                if (d instanceof Player pl && pl != p) defenders.add(pl);
+                else if (d instanceof Card dc && ((dc.isBattle() && dc.getProtectingPlayer() != p) || (!dc.isBattle() && dc.getController() != p))) {
+                    defenders.add(dc);
+                }
+            }
+            List<Card> attackers = new ArrayList<>();
+            for (Card c : p.getCreaturesInPlay()) {
+                if (c.getNetPower() <= 0) continue;
+                for (GameEntity d : defenders) {
+                    if (CombatUtil.canAttack(c, d)) { attackers.add(c); break; }
+                }
+            }
+            if (attackers.size() < 2) return steps;
+            attackers.sort(Comparator.comparingInt(EdhCombat::combatDamageOf).reversed().thenComparingInt(Card::getId));
+            if (attackers.size() > 8) attackers = attackers.subList(0, 8);
+            for (int step = 0; step < attackers.size(); step++) {
+                Card atk = attackers.get(step);
+                int atkEnt = obs.entityIndexOf(atk);
+                int dmg = combatDamageOf(atk);
+                List<GameEntity> legalDefs = new ArrayList<>();
+                for (GameEntity d : defenders) if (CombatUtil.canAttack(atk, d)) legalDefs.add(d);
+                if (legalDefs.isEmpty()) continue;
+
+                List<double[]> fs = new ArrayList<>(1 + legalDefs.size());
+                List<Double> offs = new ArrayList<>(1 + legalDefs.size());
+                List<Integer> tSeats = new ArrayList<>(1 + legalDefs.size());
+                List<Integer> tEnts = new ArrayList<>(1 + legalDefs.size());
+                double[] fHold = new double[EdhFeatures.V9_ACTION_DIM];
+                fHold[17] = 1.0; fHold[31] = 1.0; fHold[52] = Math.min(8, step) / 8.0;
+                fs.add(fHold); offs.add(0.0); tSeats.add(0); tEnts.add(atkEnt);
+
+                CastPlanAnswer.Ref want = chosenTargetByLeft.get(atk.getId());
+                int chosenIdx = 0;
+                for (int di = 0; di < legalDefs.size(); di++) {
+                    GameEntity d = legalDefs.get(di);
+                    CastPlanAnswer.Ref dref = ref(d, p);
+                    if (want != null && want.isPlayer == dref.isPlayer
+                        && (want.isPlayer ? want.player == dref.player : want.entity == dref.entity)) {
+                        chosenIdx = di + 1;
+                    }
+                    double[] fa = new double[EdhFeatures.V9_ACTION_DIM];
+                    fa[31] = 1.0; fa[52] = Math.min(8, step) / 8.0;
+                    Player defPl = d instanceof Player pl ? pl : (d instanceof Card dc ? dc.getController() : null);
+                    boolean blockable = defPl != null && attackerBlockableBy(atk, defPl);
+                    boolean dangerous = blockable && defPl != null && attackerEndangeredBy(atk, defPl);
+                    fa[18] = scale(dmg);
+                    fa[19] = dangerous ? scale(Math.max(1, atk.getCMC())) : 0.0;
+                    fa[20] = !blockable ? scale(dmg) : 0.0;
+                    fs.add(fa); offs.add(0.0);
+                    tSeats.add(defPl != null ? EdhFeatures.relSeat(p, defPl) : -1);
+                    tEnts.add(d instanceof Card dc ? obs.entityIndexOf(dc) : atkEnt);
+                }
+                steps.add(AlphaZeroDriver.buildPublicArStepJson(fs, offs, tSeats, tEnts, chosenIdx));
+            }
+        } else {
+            List<Card> threats = new ArrayList<>();
+            for (Card a : combat.getAttackers()) if (combat.getDefendingPlayerRelatedTo(a) == p) threats.add(a);
+            if (threats.isEmpty()) return steps;
+            threats.sort(Comparator.comparingInt(EdhCombat::combatDamageOf).reversed().thenComparingInt(Card::getId));
+            if (threats.size() > 8) threats = threats.subList(0, 8);
+            List<Card> blockers = new ArrayList<>();
+            for (Card b : p.getCreaturesInPlay()) {
+                for (Card a : threats) if (CombatUtil.canBlock(a, b, combat)) { blockers.add(b); break; }
+            }
+            if (blockers.size() < 2) return steps;
+            blockers.sort(Comparator.comparingInt(EdhCombat::cardValue).thenComparingInt(Card::getId));
+            if (blockers.size() > 8) blockers = blockers.subList(0, 8);
+            Player activeAttacker = p.getGame().getPhaseHandler().getPlayerTurn();
+
+            for (int step = 0; step < blockers.size(); step++) {
+                Card blk = blockers.get(step);
+                int blkEnt = obs.entityIndexOf(blk);
+                boolean isFodder = EdhFeatures.isSacOrDeathValueCard(blk, p);
+                List<Card> legalAtks = new ArrayList<>();
+                for (Card a : threats) if (CombatUtil.canBlock(a, blk, combat)) legalAtks.add(a);
+                if (legalAtks.isEmpty()) continue;
+
+                List<double[]> fs = new ArrayList<>(1 + legalAtks.size());
+                List<Double> offs = new ArrayList<>(1 + legalAtks.size());
+                List<Integer> tSeats = new ArrayList<>(1 + legalAtks.size());
+                List<Integer> tEnts = new ArrayList<>(1 + legalAtks.size());
+                double[] fNo = new double[EdhFeatures.V9_ACTION_DIM];
+                fNo[17] = 1.0; fNo[31] = 1.0; fNo[52] = Math.min(8, step) / 8.0;
+                fs.add(fNo); offs.add(0.0); tSeats.add(0); tEnts.add(blkEnt);
+
+                CastPlanAnswer.Ref want = chosenTargetByLeft.get(blk.getId());
+                int chosenIdx = 0;
+                for (int ai = 0; ai < legalAtks.size(); ai++) {
+                    Card a = legalAtks.get(ai);
+                    if (want != null && !want.isPlayer && want.entity == a.getId()) chosenIdx = ai + 1;
+                    double[] fb = new double[EdhFeatures.V9_ACTION_DIM];
+                    fb[31] = 1.0; fb[52] = Math.min(8, step) / 8.0;
+                    int atkDmg = combatDamageOf(a);
+                    fb[23] = scale(a.hasKeyword(Keyword.TRAMPLE) ? Math.min(atkDmg, Math.max(0, blk.getNetToughness())) : atkDmg);
+                    fb[24] = oneKillsOther(a, blk) ? scale(Math.max(1, blk.getCMC())) : 0.0;
+                    fb[43] = oneKillsOther(blk, a) ? 1.0 : 0.0;
+                    fb[60] = isFodder ? 1.0 : 0.0;
+                    fs.add(fb); offs.add(0.0);
+                    tSeats.add(EdhFeatures.relSeat(p, activeAttacker));
+                    tEnts.add(obs.entityIndexOf(a));
+                }
+                steps.add(AlphaZeroDriver.buildPublicArStepJson(fs, offs, tSeats, tEnts, chosenIdx));
+            }
+        }
+        return steps;
+    }
+
     public static List<Plan> plans(Player p, Combat combat, EdhFeatures.Observation obs, boolean attacking) {
+        return plans(p, combat, obs, attacking, true);
+    }
+
+    public static List<Plan> plans(Player p, Combat combat, EdhFeatures.Observation obs, boolean attacking, boolean includeArProposals) {
         List<Plan> menu = new ArrayList<>();
-        Plan nativePlan = new Plan(), empty = new Plan();
+        boolean keepNative = !DISABLE_NATIVE || AlphaZeroDriver.isTeacherSeat(p) || !AlphaZeroDriver.isV9Mode(p);
+        Plan nativePlan = new Plan();
+        nativePlan.isNative = true;
         nativePlan.f[16] = 1.0;
+
+        Plan empty = new Plan();
         empty.f[17] = 1.0;
-        menu.add(nativePlan);
-        menu.add(empty);
+        populateV9CombatFeatures(empty, p, combat, attacking);
 
         Map<String, Plan> unique = new LinkedHashMap<>();
         if (attacking) {
             List<Player> oppPlayers = new ArrayList<>();
             List<Card> oppPws = new ArrayList<>();
             List<Card> oppBattles = new ArrayList<>();
+            List<GameEntity> allDefenders = new ArrayList<>();
             for (GameEntity d : combat.getDefenders()) {
                 if (d instanceof Player pl && pl != p) {
                     oppPlayers.add(pl);
+                    allDefenders.add(pl);
                 } else if (d instanceof Card c) {
                     if (c.isBattle() && c.getProtectingPlayer() != null && c.getProtectingPlayer() != p) {
                         oppBattles.add(c);
+                        allDefenders.add(c);
                     } else if (!c.isBattle() && c.getController() != p) {
                         oppPws.add(c);
+                        allDefenders.add(c);
                     }
                 }
             }
@@ -516,6 +1049,8 @@ public final class EdhCombat {
                     Plan plan = attackSinglePlayer(p, d, obs, mode);
                     if (!plan.map.isEmpty()) unique.putIfAbsent(plan.signature(), plan);
                 }
+                Plan hold = attackCrackbackHold(p, d, obs);
+                if (!hold.map.isEmpty()) unique.putIfAbsent(hold.signature(), hold);
             }
             if (oppPlayers.size() >= 2) {
                 for (boolean lethalFocus : new boolean[] {false, true}) {
@@ -531,14 +1066,31 @@ public final class EdhCombat {
                 Plan bPlan = attackBattle(p, b, obs);
                 if (!bPlan.map.isEmpty()) unique.putIfAbsent(bPlan.signature(), bPlan);
             }
+            if (includeArProposals && !p.getGame().isSimulationCopy()) {
+                for (Plan arPlan : proposeArAttackPlans(p, combat, obs, allDefenders)) {
+                    if (!arPlan.map.isEmpty()) unique.putIfAbsent(arPlan.signature(), arPlan);
+                }
+            }
         } else {
             for (int mode = 0; mode < 6; mode++) {
                 Plan plan = block(p, combat, obs, mode);
                 if (!plan.map.isEmpty()) unique.putIfAbsent(plan.signature(), plan);
             }
+            if (includeArProposals && !p.getGame().isSimulationCopy()) {
+                for (Plan arPlan : proposeArBlockPlans(p, combat, obs)) {
+                    if (!arPlan.map.isEmpty()) unique.putIfAbsent(arPlan.signature(), arPlan);
+                }
+            }
         }
         if (unique.isEmpty()) return List.of();
-        nativePlan.f[39] = 1.0; // avoidable_delegate: explicit combat plans are available
+        for (Plan pl : unique.values()) {
+            populateV9CombatFeatures(pl, p, combat, attacking);
+        }
+        if (keepNative) {
+            nativePlan.f[39] = 1.0; // avoidable_delegate: explicit combat plans are available
+            menu.add(nativePlan);
+        }
+        menu.add(empty);
         menu.addAll(unique.values());
         return menu;
     }
@@ -574,10 +1126,15 @@ public final class EdhCombat {
     }
 
     private static int matchTeacherCombatPlan(Set<String> actual, List<Plan> menu) {
-        if (actual.isEmpty()) return 1; // Explicit empty attack / no-block plan
+        int emptyIdx = -1;
+        for (int i = 0; i < menu.size(); i++) {
+            if (!menu.get(i).isNative && menu.get(i).map.isEmpty()) { emptyIdx = i; break; }
+        }
+        if (actual.isEmpty()) return emptyIdx >= 0 ? emptyIdx : 0;
         int bestIdx = 0;
         double bestJacc = 0.0;
-        for (int i = 2; i < menu.size(); i++) {
+        for (int i = 0; i < menu.size(); i++) {
+            if (menu.get(i).isNative || menu.get(i).map.isEmpty()) continue;
             Set<String> cand = planTokens(menu.get(i));
             if (cand.equals(actual)) return i;
             int inter = 0;
@@ -591,7 +1148,7 @@ public final class EdhCombat {
                 bestIdx = i;
             }
         }
-        return bestJacc >= 0.70 ? bestIdx : 0; // Delegate only when Forge made a complex plan outside our menu
+        return bestJacc >= 0.70 ? bestIdx : 0;
     }
 
     public static boolean apply(PlayerControllerAnvil controller, Player p, Combat combat, boolean attacking) {
@@ -605,7 +1162,7 @@ public final class EdhCombat {
                 return false;
             }
             EdhFeatures.Observation obs = AlphaZeroDriver.encodeForSeat(p, attacking ? 0.5 : 1.0);
-            List<Plan> menu = plans(p, combat, obs, attacking);
+            List<Plan> menu = plans(p, combat, obs, attacking, false);
             if (menu.isEmpty()) return false;
             nativeCombat.run();
             Set<String> actual = actualCombatTokens(p, combat, attacking);
@@ -621,15 +1178,21 @@ public final class EdhCombat {
                 targetEntities.add(option.targetEntity);
                 groupIds.add(i);
             }
-            AlphaZeroDriver.recordTeacherTrajectory(
+            // Extract sequential AR steps from Forge teacher's actual combat assignments when V9 teacher mode is active!
+            List<Map<String, Object>> combatAr = null;
+            if (AlphaZeroDriver.isV9Mode(p) && chosen >= 0 && chosen < menu.size() && !menu.get(chosen).isNative) {
+                List<Map<String, Object>> built = buildWinningCombatArSteps(p, combat, obs, menu.get(chosen), attacking);
+                if (!built.isEmpty()) combatAr = built;
+            }
+            AlphaZeroDriver.recordTeacherTrajectoryWithAr(
                 AlphaZeroDriver.seatOf(p), p.getGame().getPhaseHandler().getTurn(),
                 attacking ? "attack" : "block",
-                obs, features, Collections.nCopies(menu.size(), 0.0), targetSeats, targetEntities, groupIds, chosen);
+                obs, features, Collections.nCopies(menu.size(), 0.0), targetSeats, targetEntities, groupIds, chosen, combatAr);
             return true;
         }
         EdhFeatures.Observation obs = AlphaZeroDriver.encodeForSeat(p, attacking ? 0.5 : 1.0);
         AlphaZeroDriver.populateThreatProbs(p, obs);
-        List<Plan> menu = plans(p, combat, obs, attacking);
+        List<Plan> menu = plans(p, combat, obs, attacking, true);
         if (menu.isEmpty()) return false;
         List<double[]> features = new ArrayList<>(menu.size());
         List<Integer> targetSeats = new ArrayList<>(menu.size());
@@ -652,10 +1215,17 @@ public final class EdhCombat {
         } else {
             ix = AlphaZeroDriver.pickPolicyOnly(p, obs, features, offsets, targetSeats, targetEntities, groupIds, attacking ? "attack" : "block");
         }
+        // V9 Pillar 2: attach sequential AR steps of the MCTS/policy-winning combat plan to the just-recorded trajectory!
+        if (AlphaZeroDriver.isV9Mode(p) && ix >= 0 && ix < menu.size() && !menu.get(ix).isNative) {
+            List<Map<String, Object>> arSteps = buildWinningCombatArSteps(p, combat, obs, menu.get(ix), attacking);
+            if (!arSteps.isEmpty()) {
+                AlphaZeroDriver.attachPendingArSteps(AlphaZeroDriver.seatOf(p), arSteps);
+            }
+        }
         if (AlphaZeroDriver.isReplayEnabled(p)) {
             AlphaZeroDriver.logReplayCombat(p, obs, combat, menu, attacking, ix);
         }
-        if (ix == 0) {
+        if (ix < 0 || ix >= menu.size() || menu.get(ix).isNative) {
             AlphaZeroDriver.recordCombatResult(attacking, null);
             return false;
         }

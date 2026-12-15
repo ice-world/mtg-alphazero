@@ -58,6 +58,21 @@ def paired_bootstrap_ci(
     return (float(lo), float(hi))
 
 
+def _manifest_is_v9(json_path: Path | str) -> bool:
+    try:
+        p = Path(json_path)
+        if not p.is_file():
+            return False
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return isinstance(obj, dict) and (
+            int(obj.get("deck_dim", 0) or 0) > 0
+            or int(obj.get("global_dim", 0) or 0) >= 52
+            or int(obj.get("entity_dim", 0) or 0) >= 82
+        )
+    except Exception:
+        return False
+
+
 def evaluate_paired_arena(
     out_dir: Path,
     candidate_json: Path,
@@ -78,11 +93,21 @@ def evaluate_paired_arena(
     num_shards: int = 1,
     game_format: str = "Commander",
     num_players: int = 4,
+    swap_sides: bool = False,
 ) -> dict[str, Any]:
-    """Run strictly paired 2-4 player MTG evaluation between candidate and baseline."""
+    """Run strictly paired 2-4 player MTG evaluation between candidate and baseline.
+
+    When ``swap_sides=True`` (1v1 Duplicate Bridge mode, ``num_players == 2``), Candidate and Baseline
+    play directly head-to-head on EVERY deal in both directions:
+      - Game A: Candidate on Seat `s` (`pod[s]`) vs Baseline on Seat `1-s` (`pod[1-s]`)
+      - Game B: Baseline on Seat `s` (`pod[s]`) vs Candidate on Seat `1-s` (`pod[1-s]`)
+    with identical RNG seed, shuffles, opening hands, and play/draw order.
+    """
     n_players = int(num_players)
     if n_players < 2 or n_players > 4:
         raise ValueError(f"num_players must be in [2, 4], got {n_players}")
+    if swap_sides and n_players != 2:
+        raise ValueError(f"swap_sides duplicate evaluation requires num_players == 2, got {n_players}")
     out_dir.mkdir(parents=True, exist_ok=True)
     forge = resolve_forge_dir(forge_dir)
     d_dir = (deck_dir or (REPO_ROOT / "decks")).resolve()
@@ -114,24 +139,53 @@ def evaluate_paired_arena(
     if int(num_shards) > 1:
         deals = deals[int(shard_index) :: int(num_shards)]
 
-    props = mcts_jvm_props(mcts_cfg, nn_value_weight=nn_value_weight, is_eval=True)
     base_mode = "forge" if baseline_is_forge else "eval"
     base_model = "default" if baseline_is_forge else str(Path(baseline_spec).resolve())
     cand_model = str(candidate_json.resolve())
 
+    eff_mcts = dict(mcts_cfg)
+    if swap_sides and not baseline_is_forge:
+        cand_is_v9 = _manifest_is_v9(candidate_json)
+        base_is_v9 = _manifest_is_v9(base_model)
+        if cand_is_v9 != base_is_v9:
+            # Fair mixed-architecture head-to-head: V9 seat uses V9 search flags while non-V9 seat keeps its own behavior.
+            eff_mcts.setdefault("v9_only_search", True)
+
+    props = mcts_jvm_props(eff_mcts, nn_value_weight=nn_value_weight, is_eval=True)
+
     # Alternate execution order across pairs to balance CPU/thermal effects
     tasks: list[tuple[str, str, str, list[dict[str, Any]]]] = []
-    cand_jobs = [dict(d, i=d["pair_idx"], id=f"p{d['pair_idx']:04d}-cand") for d in deals]
-    base_jobs = [dict(d, i=d["pair_idx"], id=f"p{d['pair_idx']:04d}-base") for d in deals]
+    if swap_sides:
+        cand_seat_spec = f"mcts_greedy|{cand_model}"
+        base_seat_spec = "forge" if baseline_is_forge else f"mcts_greedy|{base_model}"
+        cand_jobs = []
+        base_jobs = []
+        for d in deals:
+            s_idx = int(d["seat"])
+            o_idx = 1 - s_idx
+            specs_a = ["", ""]
+            specs_a[s_idx] = cand_seat_spec
+            specs_a[o_idx] = base_seat_spec
+            specs_b = ["", ""]
+            specs_b[s_idx] = base_seat_spec
+            specs_b[o_idx] = cand_seat_spec
+            cand_jobs.append(dict(d, i=d["pair_idx"], id=f"p{d['pair_idx']:04d}-cand", seat_specs=specs_a))
+            base_jobs.append(dict(d, i=d["pair_idx"], id=f"p{d['pair_idx']:04d}-base", seat_specs=specs_b))
+        run_cand_mode, run_base_mode = "league", "league"
+    else:
+        cand_jobs = [dict(d, i=d["pair_idx"], id=f"p{d['pair_idx']:04d}-cand") for d in deals]
+        base_jobs = [dict(d, i=d["pair_idx"], id=f"p{d['pair_idx']:04d}-base") for d in deals]
+        run_cand_mode, run_base_mode = "eval", base_mode
 
     n_workers = min(hw["workers"], max(1, len(deals)))
     for k in range(n_workers):
-        tasks.append((f"cand-w{k:02d}", "eval", cand_model, cand_jobs[k::n_workers]))
-        tasks.append((f"base-w{k:02d}", base_mode, base_model, base_jobs[k::n_workers]))
+        tasks.append((f"cand-w{k:02d}", run_cand_mode, cand_model, cand_jobs[k::n_workers]))
+        tasks.append((f"base-w{k:02d}", run_base_mode, base_model, base_jobs[k::n_workers]))
 
     shard_tag = f" shard={shard_index}/{num_shards}" if int(num_shards) > 1 else ""
+    swap_tag = " [SWAP-SIDES H2H]" if swap_sides else ""
     print(
-        f"[arena{shard_tag}] {len(deals)} paired deals ({game_format} {n_players}P | "
+        f"[arena{shard_tag}]{swap_tag} {len(deals)} paired deals ({game_format} {n_players}P | "
         f"{len(eval_decks)} decks x {pairs_per_deck}) | "
         f"cand={candidate_json.name} vs {'ForgeDefault' if baseline_is_forge else Path(base_model).name}",
         flush=True,
@@ -192,21 +246,29 @@ def evaluate_paired_arena(
         b_kept = br.get("audit", {}).get("keptHands")
         same_openings = bool(c_open and b_open and c_open == b_open and cr.get("first") == br.get("first"))
         same_kept = bool(c_kept and b_kept and c_kept == b_kept and cr.get("first") == br.get("first"))
-        pair_records.append(
-            {
-                "pair_idx": pid,
-                "deck": d["deck"],
-                "seed": d["seed"],
-                "seat": d["seat"],
-                "pod": d["pod"],
-                "same_openings_and_first": same_openings,
-                "same_kept_hands": same_kept,
-                "cand_ending": cr.get("ending"),
-                "base_ending": br.get("ending"),
-                "cand_win": cr.get("win"),
-                "base_win": br.get("win"),
-            }
-        )
+        rec: dict[str, Any] = {
+            "pair_idx": pid,
+            "deck": d["deck"],
+            "seed": d["seed"],
+            "seat": d["seat"],
+            "pod": d["pod"],
+            "same_openings_and_first": same_openings,
+            "same_kept_hands": same_kept,
+            "cand_ending": cr.get("ending"),
+            "base_ending": br.get("ending"),
+            "cand_win": cr.get("win"),
+            "base_win": br.get("win"),
+        }
+        if swap_sides:
+            opp_seat = 1 - int(d["seat"])
+            rec["swap_sides"] = True
+            rec["cand_win_swap"] = (
+                int(br.get("winner_seat") == opp_seat) if br.get("win") is not None else None
+            )
+            rec["base_win_swap"] = (
+                int(cr.get("winner_seat") == opp_seat) if cr.get("win") is not None else None
+            )
+        pair_records.append(rec)
 
     summary = summarize_pair_records(
         pair_records,
@@ -219,13 +281,20 @@ def evaluate_paired_arena(
         encoding="utf-8",
     )
     (out_dir / "arena_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    h2h_str = ""
+    if summary.get("swap_sides"):
+        h2h_str = (
+            f" | H2H={summary['h2h_cand_wins']}/{summary['h2h_total_games']} "
+            f"({summary['h2h_cand_win_rate']*100:.1f}%) "
+            f"[2-0:{summary['sweeps_2_0']}, 1-1:{summary['splits_1_1']}, 0-2:{summary['sweeps_0_2']}]"
+        )
     print(
         f"[arena{shard_tag}] complete={summary['complete_pairs']}/{summary['planned_pairs']} "
         f"(matched_opening_hands={summary['matched_opening_hands']}, matched_kept_hands={summary['matched_kept_hands']}) | "
         f"cand={summary['cand_wins']}/{summary['complete_pairs']} ({summary['cand_win_rate']*100:.1f}%) vs "
         f"base={summary['base_wins']}/{summary['complete_pairs']} ({summary['base_win_rate']*100:.1f}%) | "
         f"diff={summary['win_rate_diff']*100:+.1f}pp | boot95=[{summary['paired_bootstrap_95'][0]*100:+.1f}, "
-        f"{summary['paired_bootstrap_95'][1]*100:+.1f}]pp | p={summary['mcnemar_p']:.4f}",
+        f"{summary['paired_bootstrap_95'][1]*100:+.1f}]pp | p={summary['mcnemar_p']:.4f}{h2h_str}",
         flush=True,
     )
     return summary
@@ -248,6 +317,9 @@ def summarize_pair_records(
     base_wins = 0
     cand_only = 0
     base_only = 0
+    is_swap = any(bool(pr.get("swap_sides")) for pr in sorted_pairs)
+    h2h_cand_wins = 0
+    h2h_base_wins = 0
 
     for pr in sorted_pairs:
         deck = str(pr.get("deck", "unknown"))
@@ -269,13 +341,18 @@ def summarize_pair_records(
             elif int(bw) == 1 and int(cw) == 0:
                 base_only += 1
             pairs_by_deck[deck].append(float(int(cw) - int(bw)))
+            if is_swap:
+                cw_swap = pr.get("cand_win_swap")
+                bw_swap = pr.get("base_win_swap")
+                h2h_cand_wins += int(cw) + (int(cw_swap) if cw_swap is not None else (1 - int(bw)))
+                h2h_base_wins += int(bw) + (int(bw_swap) if bw_swap is not None else (1 - int(cw)))
 
     diff = (cand_wins - base_wins) / complete_pairs if complete_pairs > 0 else 0.0
     boot_lo, boot_hi = paired_bootstrap_ci(pairs_by_deck)
     p_val = exact_mcnemar_p(cand_only, base_only)
     cand_wilson = wilson_ci(cand_wins, complete_pairs)
     base_wilson = wilson_ci(base_wins, complete_pairs)
-    return {
+    out: dict[str, Any] = {
         "candidate": candidate,
         "baseline": baseline,
         "planned_pairs": len(sorted_pairs),
@@ -296,3 +373,21 @@ def summarize_pair_records(
         "mcnemar_p": round(p_val, 4),
         "elapsed_sec": round(elapsed_sec, 2),
     }
+    if is_swap:
+        h2h_total = 2 * complete_pairs
+        h2h_c_w = wilson_ci(h2h_cand_wins, h2h_total)
+        out.update(
+            {
+                "swap_sides": True,
+                "h2h_total_games": h2h_total,
+                "h2h_cand_wins": h2h_cand_wins,
+                "h2h_base_wins": h2h_base_wins,
+                "h2h_cand_win_rate": round(h2h_cand_wins / h2h_total, 4) if h2h_total else 0.0,
+                "h2h_base_win_rate": round(h2h_base_wins / h2h_total, 4) if h2h_total else 0.0,
+                "h2h_cand_wilson_95": [round(x, 4) for x in h2h_c_w],
+                "sweeps_2_0": cand_only,
+                "splits_1_1": max(0, complete_pairs - cand_only - base_only),
+                "sweeps_0_2": base_only,
+            }
+        )
+    return out

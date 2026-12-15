@@ -67,8 +67,12 @@ public final class AlphaZeroDriver {
         System.getProperty("az.teacher.v5", "false"));
     private static final boolean TEACHER_V8 = Boolean.parseBoolean(
         System.getProperty("az.teacher.v8", "false"));
+    private static final boolean TEACHER_V9 = Boolean.parseBoolean(
+        System.getProperty("az.teacher.v9", "false"));
     private static final boolean LEARNED_MULLIGAN = Boolean.parseBoolean(
         System.getProperty("az.mulligan.learned", "true"));
+    private static final boolean SUB_SURFACE_GREEDY = Boolean.parseBoolean(
+        System.getProperty("az.policy.subSurfaceGreedy", "false"));
     private static List<String> jobs;
     private static int currentJobIndex = -1;
     private static boolean shutdownHookAdded = false;
@@ -125,7 +129,7 @@ public final class AlphaZeroDriver {
         public final boolean isMultiTarget; // True when spell requires multi-target or multi-node autoregressive targeting
         public final boolean isMultiMode;   // True when spell is modal (Charm/Spree)
         public List<GameObject> multiTargets; // Optional pre-selected targets (used by M3 MA Gumbel beam arms)
-        public final double[] f = new double[EdhFeatures.V5_ACTION_DIM];
+        public final double[] f = new double[EdhFeatures.V9_ACTION_DIM];
         public double offset;
         public int targetSeat = -1;
         public int targetEntity = -1;
@@ -187,14 +191,29 @@ public final class AlphaZeroDriver {
         return currentNet();
     }
 
+    public static boolean isV9Seat(int s) {
+        if (s < 0 || s >= 4) return false;
+        if (seatNets[s] != null && seatNets[s].isV9()) return true;
+        return seatTeacher[s] && TEACHER_V9;
+    }
+
+    public static boolean isV9Mode(Player p) {
+        if (p == null || p.getGame() == null) return false;
+        AlphaZeroNet n = netFor(p);
+        if (n != null && n.isV9()) return true;
+        return isTeacherSeat(p) && TEACHER_V9;
+    }
+
     public static boolean isV8Seat(int s) {
         if (s < 0 || s >= 4) return false;
+        if (isV9Seat(s)) return true;
         if (seatNets[s] != null && seatNets[s].isV8()) return true;
         return seatTeacher[s] && TEACHER_V8;
     }
 
     public static boolean isV8Mode(Player p) {
         if (p == null || p.getGame() == null) return false;
+        if (isV9Mode(p)) return true;
         AlphaZeroNet n = netFor(p);
         if (n != null && n.isV8()) return true;
         return isTeacherSeat(p) && TEACHER_V8;
@@ -202,15 +221,17 @@ public final class AlphaZeroDriver {
 
     public static boolean isV5Seat(int s) {
         if (s < 0 || s >= 4) return false;
+        if (isV9Seat(s)) return true;
         if (seatNets[s] != null && seatNets[s].isV5()) return true;
-        return seatTeacher[s] && (TEACHER_V5 || TEACHER_V8);
+        return seatTeacher[s] && (TEACHER_V5 || TEACHER_V8 || TEACHER_V9);
     }
 
     public static boolean isV5Mode(Player p) {
         if (p == null || p.getGame() == null) return false;
+        if (isV9Mode(p)) return true;
         AlphaZeroNet n = netFor(p);
         if (n != null && n.isV5()) return true;
-        return isTeacherSeat(p) && (TEACHER_V5 || TEACHER_V8);
+        return isTeacherSeat(p) && (TEACHER_V5 || TEACHER_V8 || TEACHER_V9);
     }
 
     public static EdhFeatures.Observation encodeForSeat(Player p, double surfaceCode) {
@@ -218,6 +239,10 @@ public final class AlphaZeroDriver {
     }
 
     public static EdhFeatures.Observation encodeForSeat(Player p, double surfaceCode, EdhFeatures.V5ArContext arCtx) {
+        if (isV9Mode(p)) {
+            EdhFeatures.V5ArContext ctx = buildV5ArContext(p, arCtx);
+            return EdhFeatures.encodeObservationV9(p, surfaceCode, ctx);
+        }
         if (isV5Mode(p)) {
             EdhFeatures.V5ArContext ctx = buildV5ArContext(p, arCtx);
             int oppDim = isV8Mode(p) ? EdhFeatures.V8_OPP_DIM : EdhFeatures.V5_OPP_DIM;
@@ -480,8 +505,8 @@ public final class AlphaZeroDriver {
                     seatNets[s] = loadNetCached(spath);
                     seatControlled[s] = true;
                     seatUseMcts[s] = smode.startsWith("mcts");
-                    seatRecordTraj[s] = "mcts".equals(smode) || "policy_rec".equals(smode);
-                    seatGreedy[s] = smode.endsWith("_greedy") || "eval".equals(smode) || "greedy".equals(smode);
+                    seatRecordTraj[s] = "mcts".equals(smode) || "policy_rec".equals(smode) || "policy_greedy_rec".equals(smode);
+                    seatGreedy[s] = smode.endsWith("_greedy") || smode.contains("_greedy_") || "eval".equals(smode) || "greedy".equals(smode);
                 }
             } else if (!"forge".equals(mode) && subject >= 0 && subject < 4) {
                 seatNets[subject] = loadNetCached(fields[4]);
@@ -1119,18 +1144,29 @@ public final class AlphaZeroDriver {
     // ---- Unified Autoregressive Pointer & In-Resolution Choice Hooks (Groups A + B + C + D) ----
 
     private static int actionDimFor(Player p) {
+        if (isV9Mode(p)) return EdhFeatures.V9_ACTION_DIM;
         return isV5Mode(p) ? EdhFeatures.V5_ACTION_DIM : EdhFeatures.ACTION_DIM;
     }
 
     private static double[] encodeCardForSeat(Player p, Card c, int zoneCode, Combat combat) {
+        return encodeCardForSeat(p, c, zoneCode, combat, false);
+    }
+
+    private static double[] encodeCardForSeat(Player p, Card c, int zoneCode, Combat combat, boolean selectedInAr) {
+        if (isV9Mode(p)) {
+            return EdhFeatures.encodeCardEntityV5(p, c, zoneCode, combat, selectedInAr, EdhFeatures.V9_ENTITY_DIM);
+        }
         return isV5Mode(p)
-            ? EdhFeatures.encodeCardEntityV5(p, c, zoneCode, combat, false)
+            ? EdhFeatures.encodeCardEntityV5(p, c, zoneCode, combat, selectedInAr, EdhFeatures.V5_ENTITY_DIM)
             : EdhFeatures.encodeCardEntity(p, c, zoneCode, combat);
     }
 
     private static double[] encodeModeForSeat(Player p, SpellAbility parent, SpellAbility mode) {
+        if (isV9Mode(p)) {
+            return EdhFeatures.encodeModeEntityV5(p, parent, mode, false, EdhFeatures.V9_ENTITY_DIM);
+        }
         return isV5Mode(p)
-            ? EdhFeatures.encodeModeEntityV5(p, parent, mode, false)
+            ? EdhFeatures.encodeModeEntityV5(p, parent, mode, false, EdhFeatures.V5_ENTITY_DIM)
             : EdhFeatures.encodeModeEntity(p, parent, mode);
     }
 
@@ -1140,6 +1176,13 @@ public final class AlphaZeroDriver {
             if (obs.entityCardIds[j] == synthId) return j;
         }
         return -1;
+    }
+
+    public static Map<String, Object> buildPublicArStepJson(
+        List<double[]> actions, List<Double> offsets, List<Integer> targetSeats,
+        List<Integer> targetEntities, int chosen
+    ) {
+        return buildArStepJson(actions, offsets, targetSeats, targetEntities, chosen, null);
     }
 
     private static Map<String, Object> buildArStepJson(
@@ -1208,6 +1251,7 @@ public final class AlphaZeroDriver {
         AlphaZeroNet curNet = netFor(p);
         if (curNet == null || !curNet.isV5() || candidates.isEmpty()) return null;
         int actorSeat = seatOf(p);
+        int aDim = actionDimFor(p);
         AlphaZeroNet.EncodedObs enc = curNet.encodeObservation(obs);
         double nnV = curNet.valueFromEncoded(enc);
 
@@ -1245,7 +1289,7 @@ public final class AlphaZeroDriver {
             int stopIdx = -1;
             if (includeDel) {
                 delIdx = fs.size();
-                double[] fDel = new double[EdhFeatures.V5_ACTION_DIM];
+                double[] fDel = new double[aDim];
                 fDel[0] = 1.0;
                 fDel[39] = 1.0;
                 fDel[52] = step / 8.0;
@@ -1257,7 +1301,7 @@ public final class AlphaZeroDriver {
             }
             if (includeStop) {
                 stopIdx = fs.size();
-                double[] fStop = new double[EdhFeatures.V5_ACTION_DIM];
+                double[] fStop = new double[aDim];
                 fStop[31] = -1.0;
                 fStop[51] = 1.0; // is_stop_or_confirm
                 fStop[52] = Math.min(8, step) / 8.0;
@@ -1270,7 +1314,7 @@ public final class AlphaZeroDriver {
             int candStartIdx = fs.size();
             for (int cIdx : remaining) {
                 T item = candidates.get(cIdx);
-                double[] fc = new double[EdhFeatures.V5_ACTION_DIM];
+                double[] fc = new double[aDim];
                 GameObject go = (item instanceof GameObject g) ? g : null;
                 EdhFeatures.fillSubChoiceFeatures(p, go, sa, effTitle, obs, fc);
                 fc[52] = Math.min(8, step) / 8.0;
@@ -1286,7 +1330,7 @@ public final class AlphaZeroDriver {
 
             OnnxV5Net.PointerResult pr = curNet.scorePointerStep(enc, arCtx, fs, offs, seats, ents);
             double[] probs = AlphaZeroNet.softmax(pr.logits);
-            int chosen = isGreedySeat(actorSeat) ? argmax(probs) : sampleCategorical(probs);
+            int chosen = (isGreedySeat(actorSeat) || SUB_SURFACE_GREEDY) ? argmax(probs) : sampleCategorical(probs);
             arCtx = (chosen >= 0 && chosen < pr.nextArCtx.length) ? pr.nextArCtx[chosen] : null;
 
             if (step == 0) {
@@ -1340,6 +1384,7 @@ public final class AlphaZeroDriver {
         boolean allowStopAfterMin, boolean allowDelegate, boolean isNegative
     ) {
         if (candidates.isEmpty() || !isTeacherSeat(p)) return;
+        int aDim = actionDimFor(p);
         List<Integer> remaining = new ArrayList<>(candidates.size());
         for (int i = 0; i < candidates.size(); i++) remaining.add(i);
 
@@ -1373,7 +1418,7 @@ public final class AlphaZeroDriver {
             int stopIdx = -1;
             if (includeDel) {
                 delIdx = fs.size();
-                double[] fDel = new double[EdhFeatures.V5_ACTION_DIM];
+                double[] fDel = new double[aDim];
                 fDel[0] = 1.0;
                 fDel[39] = 1.0;
                 fDel[52] = step / 8.0;
@@ -1385,7 +1430,7 @@ public final class AlphaZeroDriver {
             }
             if (includeStop) {
                 stopIdx = fs.size();
-                double[] fStop = new double[EdhFeatures.V5_ACTION_DIM];
+                double[] fStop = new double[aDim];
                 fStop[31] = -1.0;
                 fStop[51] = 1.0;
                 fStop[52] = Math.min(8, step) / 8.0;
@@ -1398,7 +1443,7 @@ public final class AlphaZeroDriver {
             int candStartIdx = fs.size();
             for (int cIdx : remaining) {
                 T item = candidates.get(cIdx);
-                double[] fc = new double[EdhFeatures.V5_ACTION_DIM];
+                double[] fc = new double[aDim];
                 GameObject go = (item instanceof GameObject g) ? g : null;
                 EdhFeatures.fillSubChoiceFeatures(p, go, sa, effTitle, obs, fc);
                 fc[52] = Math.min(8, step) / 8.0;
@@ -1476,6 +1521,7 @@ public final class AlphaZeroDriver {
     ) {
         AlphaZeroNet curNet = netFor(p);
         if (curNet == null || !curNet.isV5()) return null;
+        int aDim = actionDimFor(p);
         EdhFeatures.Observation baseObs = encodeForSeat(p, 1.5);
         EdhFeatures.Observation obs = (extraEntVecs != null && !extraEntVecs.isEmpty())
             ? EdhFeatures.withCandidateEntities(baseObs, extraEntVecs, extraEntIds)
@@ -1490,7 +1536,7 @@ public final class AlphaZeroDriver {
         int delIdx = -1;
         if (allowDelegate) {
             delIdx = 0;
-            double[] fDel = new double[EdhFeatures.V5_ACTION_DIM];
+            double[] fDel = new double[aDim];
             fDel[0] = 1.0;
             fDel[39] = 1.0;
             fs.add(fDel);
@@ -1500,7 +1546,7 @@ public final class AlphaZeroDriver {
             grps.add(0);
         }
         int yesIdx = fs.size();
-        double[] fYes = new double[EdhFeatures.V5_ACTION_DIM];
+        double[] fYes = new double[aDim];
         EdhFeatures.fillSubChoiceFeatures(p, null, sa, title, obs, fYes);
         fYes[33] = -1.0;
         fYes[51] = 1.0;
@@ -1511,7 +1557,7 @@ public final class AlphaZeroDriver {
         grps.add(yesIdx);
 
         int noIdx = fs.size();
-        double[] fNo = new double[EdhFeatures.V5_ACTION_DIM];
+        double[] fNo = new double[aDim];
         EdhFeatures.fillSubChoiceFeatures(p, null, sa, title, obs, fNo);
         fNo[33] = 1.0;
         fNo[51] = 0.0;
@@ -1526,7 +1572,7 @@ public final class AlphaZeroDriver {
         double nnV = curNet.valueFromEncoded(enc);
         double[] logits = curNet.scoreActionsEncoded(enc, fs, offs, seats, ents);
         double[] probs = AlphaZeroNet.softmax(logits);
-        int chosen = isGreedySeat(actorSeat) ? argmax(probs) : sampleCategorical(probs);
+        int chosen = (isGreedySeat(actorSeat) || SUB_SURFACE_GREEDY) ? argmax(probs) : sampleCategorical(probs);
         if (recordTraj) {
             subChoices++;
             recordTrajectory(
@@ -1545,7 +1591,8 @@ public final class AlphaZeroDriver {
         Player p, String surface, String title, SpellAbility sa,
         List<double[]> extraEntVecs, List<Integer> extraEntIds, boolean allowDelegate, boolean teacherYes
     ) {
-        if (!isTeacherSeat(p) || !TEACHER_V5) return;
+        if (!isTeacherSeat(p) || !isV5Mode(p)) return;
+        int aDim = actionDimFor(p);
         EdhFeatures.Observation baseObs = encodeForSeat(p, 1.5);
         EdhFeatures.Observation obs = (extraEntVecs != null && !extraEntVecs.isEmpty())
             ? EdhFeatures.withCandidateEntities(baseObs, extraEntVecs, extraEntIds)
@@ -1558,7 +1605,7 @@ public final class AlphaZeroDriver {
         List<Integer> grps = new ArrayList<>(3);
 
         if (allowDelegate) {
-            double[] fDel = new double[EdhFeatures.V5_ACTION_DIM];
+            double[] fDel = new double[aDim];
             fDel[0] = 1.0;
             fDel[39] = 1.0;
             fs.add(fDel);
@@ -1568,7 +1615,7 @@ public final class AlphaZeroDriver {
             grps.add(0);
         }
         int yesIdx = fs.size();
-        double[] fYes = new double[EdhFeatures.V5_ACTION_DIM];
+        double[] fYes = new double[aDim];
         EdhFeatures.fillSubChoiceFeatures(p, null, sa, title, obs, fYes);
         fYes[33] = -1.0;
         fYes[51] = 1.0;
@@ -1579,7 +1626,7 @@ public final class AlphaZeroDriver {
         grps.add(yesIdx);
 
         int noIdx = fs.size();
-        double[] fNo = new double[EdhFeatures.V5_ACTION_DIM];
+        double[] fNo = new double[aDim];
         EdhFeatures.fillSubChoiceFeatures(p, null, sa, title, obs, fNo);
         fNo[33] = 1.0;
         fNo[51] = 0.0;
@@ -1628,11 +1675,11 @@ public final class AlphaZeroDriver {
             for (int i = 0; i < cands.size(); i++) {
                 GameObject go = cands.get(i);
                 if (go instanceof Card c) {
-                    extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+                    extraVecs.add(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
                     extraIds.add(c.getId());
                     candEntIds[i] = c.getId();
                 } else if (go instanceof SpellAbility ssa && ssa.getHostCard() != null) {
-                    extraVecs.add(EdhFeatures.encodeCardEntityV5(p, ssa.getHostCard(), EdhFeatures.ZONE_STACK, combat, false));
+                    extraVecs.add(encodeCardForSeat(p, ssa.getHostCard(), EdhFeatures.ZONE_STACK, combat));
                     extraIds.add(ssa.getHostCard().getId());
                     candEntIds[i] = ssa.getHostCard().getId();
                 } else {
@@ -1664,6 +1711,7 @@ public final class AlphaZeroDriver {
         if (p == null || sa == null || beamWidth <= 0) return out;
         AlphaZeroNet curNet = netFor(p);
         if (curNet == null || !curNet.isV5()) return out;
+        int aDim = actionDimFor(p);
 
         // Collect all targeting nodes + candidate pools once
         Combat combat = p.getGame().getPhaseHandler().getCombat();
@@ -1696,11 +1744,11 @@ public final class AlphaZeroDriver {
             for (int i = 0; i < cands.size(); i++) {
                 GameObject go = cands.get(i);
                 if (go instanceof Card c) {
-                    extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+                    extraVecs.add(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
                     extraIds.add(c.getId());
                     candEntIds[i] = c.getId();
                 } else if (go instanceof SpellAbility ssa && ssa.getHostCard() != null) {
-                    extraVecs.add(EdhFeatures.encodeCardEntityV5(p, ssa.getHostCard(), EdhFeatures.ZONE_STACK, combat, false));
+                    extraVecs.add(encodeCardForSeat(p, ssa.getHostCard(), EdhFeatures.ZONE_STACK, combat));
                     extraIds.add(ssa.getHostCard().getId());
                     candEntIds[i] = ssa.getHostCard().getId();
                 } else {
@@ -1753,7 +1801,7 @@ public final class AlphaZeroDriver {
                     int stopIdx = -1;
                     if (incStop) {
                         stopIdx = 0;
-                        double[] fStop = new double[EdhFeatures.V5_ACTION_DIM];
+                        double[] fStop = new double[aDim];
                         fStop[31] = -1.0;
                         fStop[51] = 1.0;
                         fStop[52] = Math.min(8, step) / 8.0;
@@ -1765,7 +1813,7 @@ public final class AlphaZeroDriver {
                     int startIdx = fs.size();
                     for (int cIdx : rem) {
                         GameObject go = cands.get(cIdx);
-                        double[] fc = new double[EdhFeatures.V5_ACTION_DIM];
+                        double[] fc = new double[aDim];
                         EdhFeatures.fillSubChoiceFeatures(p, go, part, "Choose Targets", obs, fc);
                         fc[52] = Math.min(8, step) / 8.0;
                         fs.add(fc);
@@ -1824,7 +1872,7 @@ public final class AlphaZeroDriver {
     }
 
     private static void recordTeacherMultiTargetCast(Player p, SpellAbility pickedSa) {
-        if (p == null || pickedSa == null || !isTeacherSeat(p) || !TEACHER_V5) return;
+        if (p == null || pickedSa == null || !isTeacherSeat(p) || !isV5Mode(p)) return;
         Combat combat = p.getGame().getPhaseHandler().getCombat();
         for (SpellAbility part = pickedSa; part != null; part = part.getSubAbility()) {
             if (!part.usesTargeting() || part.getTargets() == null) continue;
@@ -1847,7 +1895,7 @@ public final class AlphaZeroDriver {
             for (int i = 0; i < cands.size(); i++) {
                 GameObject go = cands.get(i);
                 if (go instanceof Card c) {
-                    extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+                    extraVecs.add(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
                     extraIds.add(c.getId());
                     candEntIds[i] = c.getId();
                 } else {
@@ -1901,11 +1949,11 @@ public final class AlphaZeroDriver {
         for (int i = 0; i < cands.size(); i++) {
             GameObject go = cands.get(i);
             if (go instanceof Card c) {
-                extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+                extraVecs.add(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
                 extraIds.add(c.getId());
                 candEntIds[i] = c.getId();
             } else if (go instanceof SpellAbility ssa && ssa.getHostCard() != null) {
-                extraVecs.add(EdhFeatures.encodeCardEntityV5(p, ssa.getHostCard(), EdhFeatures.ZONE_STACK, combat, false));
+                extraVecs.add(encodeCardForSeat(p, ssa.getHostCard(), EdhFeatures.ZONE_STACK, combat));
                 extraIds.add(ssa.getHostCard().getId());
                 candEntIds[i] = ssa.getHostCard().getId();
             } else {
@@ -1962,7 +2010,7 @@ public final class AlphaZeroDriver {
         for (int i = 0; i < cands.size(); i++) {
             GameObject go = cands.get(i);
             if (go instanceof Card c) {
-                extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+                extraVecs.add(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
                 extraIds.add(c.getId());
                 candEntIds[i] = c.getId();
             } else {
@@ -2028,7 +2076,7 @@ public final class AlphaZeroDriver {
         for (int i = 0; i < cands.size(); i++) {
             GameObject go = cands.get(i);
             if (go instanceof Card c) {
-                extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+                extraVecs.add(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
                 extraIds.add(c.getId());
                 candEntIds[i] = c.getId();
             } else {
@@ -2092,7 +2140,7 @@ public final class AlphaZeroDriver {
         List<Integer> extraIds = new ArrayList<>(cap);
         int[] candEntIds = new int[cap];
         for (int i = 0; i < cap; i++) {
-            extraVecs.add(EdhFeatures.encodeModeEntityV5(p, sa, cands.get(i), false));
+            extraVecs.add(encodeModeForSeat(p, sa, cands.get(i)));
             int synthId = -(20000 + i);
             extraIds.add(synthId);
             candEntIds[i] = synthId;
@@ -2147,7 +2195,7 @@ public final class AlphaZeroDriver {
         int[] candEntIds = new int[cap];
         for (int i = 0; i < cap; i++) {
             Card c = cands.get(i);
-            extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, EdhFeatures.ZONE_KNOWN_TOP, combat, false));
+            extraVecs.add(encodeCardForSeat(p, c, EdhFeatures.ZONE_KNOWN_TOP, combat));
             extraIds.add(c.getId());
             candEntIds[i] = c.getId();
         }
@@ -2210,7 +2258,7 @@ public final class AlphaZeroDriver {
         int[] candEntIds = new int[cap];
         for (int i = 0; i < cap; i++) {
             Card c = cands.get(i);
-            extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+            extraVecs.add(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
             extraIds.add(c.getId());
             candEntIds[i] = c.getId();
         }
@@ -2260,7 +2308,7 @@ public final class AlphaZeroDriver {
         }
         setActiveSeat(p);
         Combat combat = p.getGame().getPhaseHandler().getCombat();
-        List<double[]> ev = List.of(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+        List<double[]> ev = List.of(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
         List<Integer> eid = List.of(c.getId());
         if (isTeacherSeat(p)) {
             boolean res = nativeFn.get();
@@ -2289,7 +2337,7 @@ public final class AlphaZeroDriver {
         List<Integer> extraIds = new ArrayList<>(cap);
         int[] candEntIds = new int[cap];
         for (int i = 0; i < cap; i++) {
-            extraVecs.add(EdhFeatures.encodeModeEntityV5(p, cands.get(i), cands.get(i), false));
+            extraVecs.add(encodeModeForSeat(p, cands.get(i), cands.get(i)));
             int synthId = -(30000 + i);
             extraIds.add(synthId);
             candEntIds[i] = synthId;
@@ -2507,7 +2555,7 @@ public final class AlphaZeroDriver {
         int[] candEntIds = new int[cands.size()];
         for (int i = 0; i < cands.size(); i++) {
             Card c = cands.get(i);
-            extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, zoneCodeOf(p, c), combat, false));
+            extraVecs.add(encodeCardForSeat(p, c, zoneCodeOf(p, c), combat));
             extraIds.add(c.getId());
             candEntIds[i] = c.getId();
         }
@@ -2620,7 +2668,7 @@ public final class AlphaZeroDriver {
         int[] candEntIds = new int[cands.size()];
         for (int i = 0; i < cands.size(); i++) {
             Card c = cands.get(i);
-            extraVecs.add(EdhFeatures.encodeCardEntityV5(player, c, zoneCodeOf(player, c), combat, false));
+            extraVecs.add(encodeCardForSeat(player, c, zoneCodeOf(player, c), combat));
             extraIds.add(c.getId());
             candEntIds[i] = c.getId();
         }
@@ -2663,7 +2711,7 @@ public final class AlphaZeroDriver {
         int[] candEntIds = new int[cands.size()];
         for (int i = 0; i < cands.size(); i++) {
             Card c = cands.get(i);
-            extraVecs.add(EdhFeatures.encodeCardEntityV5(player, c, EdhFeatures.ZONE_OWN_HAND, combat, false));
+            extraVecs.add(encodeCardForSeat(player, c, EdhFeatures.ZONE_OWN_HAND, combat));
             extraIds.add(c.getId());
             candEntIds[i] = c.getId();
         }
@@ -2701,7 +2749,7 @@ public final class AlphaZeroDriver {
         int[] candEntIds = new int[cands.size()];
         for (int i = 0; i < cands.size(); i++) {
             Card c = cands.get(i);
-            extraVecs.add(EdhFeatures.encodeCardEntityV5(p, c, EdhFeatures.ZONE_BATTLEFIELD, combat, false));
+            extraVecs.add(encodeCardForSeat(p, c, EdhFeatures.ZONE_BATTLEFIELD, combat));
             extraIds.add(c.getId());
             candEntIds[i] = c.getId();
         }
@@ -2771,13 +2819,13 @@ public final class AlphaZeroDriver {
         List<Integer> eid = new ArrayList<>();
         if (pile1 != null) {
             for (Card c : pile1) {
-                ev.add(EdhFeatures.encodeCardEntityV5(p, c, EdhFeatures.ZONE_LIBRARY_TUTOR, combat, true));
+                ev.add(encodeCardForSeat(p, c, EdhFeatures.ZONE_LIBRARY_TUTOR, combat, true));
                 eid.add(c.getId());
             }
         }
         if (pile2 != null) {
             for (Card c : pile2) {
-                ev.add(EdhFeatures.encodeCardEntityV5(p, c, EdhFeatures.ZONE_LIBRARY_TUTOR, combat, false));
+                ev.add(encodeCardForSeat(p, c, EdhFeatures.ZONE_LIBRARY_TUTOR, combat, false));
                 eid.add(c.getId());
             }
         }
@@ -2807,7 +2855,7 @@ public final class AlphaZeroDriver {
         List<double[]> ev = new ArrayList<>(hand.size());
         List<Integer> eid = new ArrayList<>(hand.size());
         for (Card c : hand) {
-            ev.add(EdhFeatures.encodeCardEntityV5(p, c, EdhFeatures.ZONE_OWN_HAND, combat, false));
+            ev.add(encodeCardForSeat(p, c, EdhFeatures.ZONE_OWN_HAND, combat));
             eid.add(c.getId());
         }
         if (isTeacherSeat(p)) {
@@ -2836,7 +2884,7 @@ public final class AlphaZeroDriver {
         int[] candEntIds = new int[cands.size()];
         for (int i = 0; i < cands.size(); i++) {
             Card c = cands.get(i);
-            ev.add(EdhFeatures.encodeCardEntityV5(p, c, EdhFeatures.ZONE_OWN_HAND, combat, false));
+            ev.add(encodeCardForSeat(p, c, EdhFeatures.ZONE_OWN_HAND, combat));
             eid.add(c.getId());
             candEntIds[i] = c.getId();
         }
@@ -3097,7 +3145,7 @@ public final class AlphaZeroDriver {
             : (curNet.isV3()
                 ? AlphaZeroNet.expProbs(AlphaZeroNet.hierarchicalLogSoftmax(effLogits, groupIds))
                 : AlphaZeroNet.softmax(effLogits));
-        int chosen = isGreedySeat(actorSeat) ? argmax(trueProbs) : sampleCategorical(sampleProbs);
+        int chosen = (isGreedySeat(actorSeat) || (SUB_SURFACE_GREEDY && isSubSurface)) ? argmax(trueProbs) : sampleCategorical(sampleProbs);
         recordTrajectory(
             actorSeat, p.getGame().getPhaseHandler().getTurn(), surface, obs, fs, offsets,
             targetSeats, targetEntities, groupIds, null, trueProbs, nnV, nnV, chosen, false, false);
@@ -3125,6 +3173,25 @@ public final class AlphaZeroDriver {
         recordTrajectory(
             actorSeat, turn, surface, obs, actions, offsets, targetSeats, targetEntities, groupIds,
             null, null, 0.0, 0.0, chosen, false, true);
+    }
+
+    public static void recordTeacherTrajectoryWithAr(
+        int actorSeat, int turn, String surface, EdhFeatures.Observation obs, List<double[]> actions,
+        List<Double> offsets, List<Integer> targetSeats, List<Integer> targetEntities, List<Integer> groupIds,
+        int chosen, List<Map<String, Object>> arSteps
+    ) {
+        recordTrajectoryWithAr(
+            actorSeat, turn, surface, obs, actions, offsets, targetSeats, targetEntities, groupIds,
+            null, null, 0.0, 0.0, chosen, false, true, arSteps);
+    }
+
+    /** V9: Attach winning combat AR supervision steps onto the most recently recorded pending row for `actorSeat`. */
+    public static synchronized void attachPendingArSteps(int actorSeat, List<Map<String, Object>> arSteps) {
+        if (actorSeat < 0 || actorSeat >= 4 || arSteps == null || arSteps.isEmpty()) return;
+        Map<String, Object> pending = pendingTrajRow[actorSeat];
+        if (pending != null) {
+            pending.put("ar_steps", arSteps);
+        }
     }
 
     public static void recordTrajectory(
@@ -3185,6 +3252,7 @@ public final class AlphaZeroDriver {
         if (trajOut == null || actorSeat < 0 || actorSeat >= 4 || !seatRecordTraj[actorSeat]) return;
 
         boolean v5 = isV5Seat(actorSeat);
+        boolean v9 = isV9Seat(actorSeat);
         double[] curSnap = (v5 && lastPlayerRef[actorSeat] != null)
             ? EdhFeatures.extractDeltaSnapshot(lastPlayerRef[actorSeat])
             : null;
@@ -3199,7 +3267,7 @@ public final class AlphaZeroDriver {
             pendingDeltaSnap[actorSeat] = null;
         }
 
-        int targetActionDim = v5 ? EdhFeatures.V5_ACTION_DIM : EdhFeatures.ACTION_DIM;
+        int targetActionDim = v9 ? EdhFeatures.V9_ACTION_DIM : (v5 ? EdhFeatures.V5_ACTION_DIM : EdhFeatures.ACTION_DIM);
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("game_id", gameId);
         row.put("seat", actorSeat);
@@ -3209,6 +3277,9 @@ public final class AlphaZeroDriver {
         row.put("state", roundArray(obs.globalState));
         row.put("opponents", roundMatrix(obs.opponents));
         row.put("seat_alive", obs.seatAlive);
+        if (obs.selfDeck != null && obs.selfDeck.length > 0) {
+            row.put("self_deck", roundArray(obs.selfDeck));
+        }
         if (obs.entities != null && obs.entities.length > 0) {
             row.put("entities", roundMatrix4(obs.entities));
         }
@@ -3240,8 +3311,13 @@ public final class AlphaZeroDriver {
             row.put("ar_steps", arSteps);
         }
         if (v5 && lastPlayerRef[actorSeat] != null) {
-            int bDim = isV8Seat(actorSeat) ? EdhFeatures.V8_BELIEF_DIM : EdhFeatures.V7_BELIEF_DIM;
+            int bDim = v9 ? EdhFeatures.V9_BELIEF_DIM : (isV8Seat(actorSeat) ? EdhFeatures.V8_BELIEF_DIM : EdhFeatures.V7_BELIEF_DIM);
             row.put("opp_belief", EdhFeatures.encodeOppBeliefTargets(lastPlayerRef[actorSeat], bDim));
+            if (v9) {
+                row.put("opp_deck_target", roundMatrix4(EdhFeatures.encodeOppDeckProfileTargets(lastPlayerRef[actorSeat])));
+                row.put("opp_hand_sem_target", roundMatrix4(EdhFeatures.encodeOppHandSemTargets(lastPlayerRef[actorSeat])));
+                row.put("opp_oracle_priv", roundMatrix4(EdhFeatures.encodeOppOraclePrivTargets(lastPlayerRef[actorSeat])));
+            }
         }
 
         if (v5 && curSnap != null) {
@@ -3408,13 +3484,13 @@ public final class AlphaZeroDriver {
         for (int i = 0; i < menu.size(); i++) {
             sourceCards.add(null);
             List<Map<String, Object>> arrows = new ArrayList<>();
-            if (i == 0) {
+            EdhCombat.Plan pl = menu.get(i);
+            if (pl.isNative) {
                 labels.add("Delegate (Forge AI)");
-            } else if (i == 1) {
+            } else if (pl.map.isEmpty()) {
                 labels.add(attacking ? "No Attacks (Hold Back)" : "No Blocks (Take Damage)");
             } else {
-                EdhCombat.Plan pl = menu.get(i);
-                labels.add(formatCombatPlanLabel(g, pl, attacking));
+                labels.add((pl.isArProposal ? "[AR] " : "") + formatCombatPlanLabel(g, pl, attacking));
                 for (CombatMapAnswer.Assignment a : pl.map) {
                     Card left = g.findById(a.left.entity);
                     String lName = left != null ? left.getName() : null;

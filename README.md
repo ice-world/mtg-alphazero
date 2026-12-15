@@ -1,167 +1,153 @@
 # `mtg-alphazero`
 
-> **Open-source AlphaZero + Open-Loop Belief-IS Gumbel MCTS + Entity Transformer framework for Magic: The Gathering across any format — powered by the full Forge rules engine.**
+> **Open-source AlphaZero + Multi-World Belief-IS Gumbel MCTS + MoE Entity Transformer framework for Magic: The Gathering — supporting high-throughput Pioneer on native Rust [`phase.rs`](https://github.com/phase-rs/phase) and 2–4 player Commander / Constructed on [Forge](https://github.com/Card-Forge/forge).**
 
-[![Release: v0.3.0 (V8.2 Frontier)](https://img.shields.io/badge/Release-v0.3.0%20(V8.2%20Frontier)-brightgreen.svg)](https://github.com/ice-world/mtg-alphazero/releases/tag/v0.3.0)
+[![Release: v0.4.0 (Pioneer V13 Frontier)](https://img.shields.io/badge/Release-v0.4.0%20(Pioneer%20V13%20Frontier)-brightgreen.svg)](https://github.com/ice-world/mtg-alphazero/releases/tag/v0.4.0)
+[![Release: v0.3.0 (Commander V8.2)](https://img.shields.io/badge/Commander-v0.3.0%20(V8.2%20Frontier)-blue.svg)](https://github.com/ice-world/mtg-alphazero/releases/tag/v0.3.0)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![Java 17+](https://img.shields.io/badge/java-17%2B-orange.svg)](java/)
+[![Rust + Java 17+](https://img.shields.io/badge/engines-Rust%20phase.rs%20%7C%20Java%20Forge-orange.svg)](rust/phase_az/)
 
-`mtg-alphazero` trains general-purpose Magic: The Gathering agents on top of the complete **34,000+ card Forge rules engine** without hardcoding card IDs or format-specific neural heads. The same architecture trains cleanly on **1v1 Constructed (Standard, Modern, Pioneer, Legacy, Vintage, Pauper)**, **4-player Commander / EDH**, **Duel Commander**, **Brawl**, **Oathbreaker**, and **Tiny Leaders**.
+`mtg-alphazero` trains **general-purpose Magic: The Gathering agents** with **zero card-ID hardcoding, zero deck-specific rules, zero hand-crafted reward shaping, and zero hidden-information leakage**. The repository ships two production backends sharing a single PyTorch/ONNX architecture:
+
+1. **Native Rust `phase.rs` Bridge (`rust/phase_az/`) — Pioneer V13 Frontier (`v0.4.0`)**: CUDA-batched ONNX Runtime inference (`~2,000 games/hr`), Dual-GPU Async MuZero Reanalyze, Multi-World Regret Belief-IS Gumbel MCTS, Uncertainty-Triggered VinePPO, AZR1 compressed binary trajectories, and an interactive browser play server (`mtg-alphazero phase-play`).
+2. **Java Forge Overlay (`java/`) — 4-Player Commander & Any-Format (`v0.3.0`)**: Runs on the full 34,000+ card Forge JVM engine across 4-player Commander/EDH, Brawl, Oathbreaker, and 1v1 Constructed with an integrated Local Web Studio (`mtg-alphazero studio`).
 
 ---
 
-## Pretrained Public Weights (`v0.3.0` — V8.2 Frontier Commander)
+## Pretrained Public Models & Open Datasets
 
-Ready-to-run **V8.2 Frontier (`iter_020`)** 4-player Commander weights are published on the [**`v0.3.0` GitHub Release**](https://github.com/ice-world/mtg-alphazero/releases/tag/v0.3.0):
+### 1. `v0.4.0` — Pioneer V13 Frontier (60-Iteration Self-Play + Held-Out Transfer Verified)
 
-| Asset | Purpose | Format |
+Published on [**GitHub Release `v0.4.0`**](https://github.com/ice-world/mtg-alphazero/releases/tag/v0.4.0):
+
+| Asset | Contents | Format |
 |---|---|---|
-| `champion_v8_onnx.zip` | Ready-to-run JVM inference bundle (`champion.json`, `champion_encoder.onnx`, `champion_pointer.onnx`) | ONNX Runtime (CPU/JVM) |
-| `oracle_text_dense32_int8.bin` | 32-dim INT8 dense Oracle-text lookup table for all 34,000+ Forge cards (place in `checkpoints/`) | Binary (`MTGD32V1`) |
-| `champion.pt` | Full PyTorch checkpoint (includes Suphx Oracle Critic weights for fine-tuning / resuming RL) | PyTorch `.pt` |
+| `champion.json`, `champion_encoder.onnx`, `champion_pointer.onnx` | V13 Champion (`iter_036`) ready for auto-download by `mtg-alphazero phase-play` | ONNX Runtime (CUDA / CPU) |
+| `champion_v5_onnx.zip` | Single-file portable ONNX bundle of V13 Champion (`iter_036`) | ZIP (ONNX) |
+| `champion.pt` | Full PyTorch `iter_036` checkpoint (incl. Suphx Oracle Critic & World Model for fine-tuning / RL) | PyTorch `.pt` |
+| `latest.json`, `latest_encoder.onnx`, `latest_pointer.onnx`, `latest.pt` | Final `iter_060` checkpoint (ONNX + PyTorch) | ONNX + PyTorch |
+| `oracle_text_dense32_int8.bin` | 32-dim INT8 dense Oracle-text lookup table (`BAAI/bge-small-en-v1.5`, place in `checkpoints/`) | Binary (`MTGD32V1`) |
+| `v13_pioneer_eval_and_telemetry_data.tar.gz` | Complete structured V13 dataset: Held-Out `transfer` (`arena_summary.json` + `pairs.jsonl`), all 15 Dev Arenas (`I04–I60`), 60-iter `loop_state.json`, and per-iter `done.json` stats | JSON / JSONL archive |
+| `v13_pioneer_trajectories_iter060.tar.gz` | Open research trajectory sample from `iter_060` (`800` self-play + `220` Reanalyze games in AZR1 binary format + `games_summary.jsonl`) | AZR1 `.azbin.gz` archive |
 | `SHA256SUMS.txt` | Cryptographic checksums for all release artifacts | SHA-256 |
 
-### Download & Run in 60 Seconds
+#### Play Pioneer Against V13 Frontier in Browser (Auto-Downloads `v0.4.0` Weights)
 ```bash
-# 1. Install & build the Forge Java overlay once
 git clone https://github.com/ice-world/mtg-alphazero.git
 cd mtg-alphazero
 pip install -e ".[onnx,dev]"
-mtg-alphazero setup
 
-# 2. Download public V8.2 weights + dense Oracle text table (or let `mtg-alphazero studio` auto-sync!)
-mkdir -p checkpoints weights/v8.2
+# 1. Build native Rust `phase-az` with browser play server (clones & pins phase.rs once)
+mtg-alphazero phase-setup --serve
+
+# 2. Download the dense Oracle-text table once
+mkdir -p checkpoints
 curl -L -o checkpoints/oracle_text_dense32_int8.bin \
-  https://github.com/ice-world/mtg-alphazero/releases/download/v0.3.0/oracle_text_dense32_int8.bin
-curl -L -o weights/v8.2/champion_v8_onnx.zip \
-  https://github.com/ice-world/mtg-alphazero/releases/download/v0.3.0/champion_v8_onnx.zip
-unzip -o weights/v8.2/champion_v8_onnx.zip -d weights/v8.2/
+  https://github.com/ice-world/mtg-alphazero/releases/download/v0.4.0/oracle_text_dense32_int8.bin
 
-# 3. Launch Local Web Studio (auto-syncs v0.3.0 weights & imports Moxfield/Archidekt decks)
-mtg-alphazero studio
-
-# 4. Or run paired blind evaluation on held-out Commander decks vs Forge Default
-mtg-alphazero eval --config configs/v8.json \
-  --candidate weights/v8.2/champion.json --baseline forge \
-  --deck-split transfer --pairs-per-deck 8 --nn-value-weight 0.30 \
-  --out-dir runs/eval_v8_transfer
+# 3. Launch live browser Human-vs-AI / AI-vs-AI server (auto-downloads v0.4.0 champion + latest ONNX)
+mtg-alphazero phase-play --mcts-sims 128 --port 9374
+# Open http://127.0.0.1:9374/az
 ```
 
 ---
 
-## V8.2 Frontier Benchmarks (Strictly Paired Blind Evaluation vs Forge Default)
+## V13 Frontier Pioneer Benchmarks (`v0.4.0`, Zero Leakage)
 
-Evaluated with **identical opening hands and deck shuffles** (`nn_value_weight = 0.30`, zero training/tuning overlap with any eval deck or commander):
+All evaluations use **strict Swap-Sides paired deals** (identical opening hands and shuffles played from both sides against `PhaseAI (VeryHard)`) under strict disjoint deck splits (`10 train` / `2 dev` / `4 transfer`, **0 deck overlap**). Full report: [`docs/v13-pioneer-frontier-report.md`](docs/v13-pioneer-frontier-report.md) | Machine-readable JSON: [`docs/benchmarks/`](docs/benchmarks/).
 
-| Held-Out Split | Planned / Complete Pairs | Matched Hands (Open / Kept) | V8.2 Frontier Win Rate (Wilson 95% CI) | Forge Default Win Rate (Wilson 95% CI) | Paired Delta (Stratified Boot 95% CI) | Discordant (V8.2 / Forge) | Exact McNemar `p` |
+### 1. Held-Out `transfer` Zero-Shot Generalization (4 Completely Unseen Decks, 160-sim vs `PhaseAI VeryHard`)
+
+Evaluated once after training completed on 4 decks **never used in training, hyperparameter tuning, or checkpoint selection** (`champion = iter_036`, `64` paired deals / `128` legs, `125/128 = 97.7%` natural completion):
+
+| Unseen `transfer` Deck (Archetype) | Complete / Planned Pairs | Natural Legs | H2H Win Rate | Wilson 95% CI | Cand vs Base (Same Deck) | `[2-0 / 1-1 / 0-2]` | Exact McNemar `p` |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **`transfer` (4 unseen WotC precons)** | 32 / 27 (84.4%) | 30/32 / 30/32 | **10/27 (37.0%)** `[21.5%, 55.8%]` | 7/27 (25.9%) `[13.2%, 44.7%]` | **+11.1pp** `[-7.4, +29.6]pp` | 5 vs 2 | 0.4531 |
-| **Zero-Shot OOD (`Brenard_Moxfield`)** | 12 / 12 (100%) | 12/12 / 12/12 | **3/12 (25.0%)** `[8.9%, 53.2%]` | 0/12 (0.0%) `[0.0%, 24.3%]` | **+25.0pp** `[0.0, +50.0]pp` | 3 vs 0 | 0.2500 |
-| **Combined All Unseen (5 decks)** | **44 / 39 (88.6%)** | **42/44 / 42/44** | **13/39 (33.3%)** `[20.6%, 49.0%]` | **7/39 (17.9%)** `[9.0%, 32.7%]` | **+15.4pp** **`[+2.6, +30.8]pp`** | **8 vs 2** | **0.1094** |
+| **`MonoBlackDemons`** (Midrange) | 16 / 16 | 32 / 32 | **23/32 (71.9%)** | `[54.6%, 84.4%]` | **15/16 (93.8%)** vs 8/16 (50.0%) | **`[7 / 9 / 0]`** | **0.0156** |
+| **`SelesnyaAuras`** (Aggro / Auras) | 16 / 16 | 32 / 32 | **23/32 (71.9%)** | `[54.6%, 84.4%]` | **13/16 (81.2%)** vs 6/16 (37.5%) | **`[7 / 9 / 0]`** | **0.0156** |
+| **`JundSacrifice`** (Sacrifice Combo) | 14 / 16 | 30 / 32 | **18/28 (64.3%)** | `[45.8%, 79.3%]` | **7/14 (50.0%)** vs 3/14 (21.4%) | **`[5 / 8 / 1]`** | 0.2188 |
+| **`AzoriusControl`** (Pure Reactive Control) | 15 / 16 | 31 / 32 | 13/30 (43.3%) | `[27.4%, 60.8%]` | 1/15 (6.7%) vs 3/15 (20.0%) | `[1 / 11 / 3]` | 0.6250 |
+| **All 4 Unseen `transfer` Decks** | **61 / 64** | **125 / 128** | **77/122 (63.1%)** | **`[54.3%, 71.2%]`** | **36/61 (59.0%) vs 20/61 (32.8%)** (`+26.2pp`, Boot95 `[+13.1, +39.3]pp`) | **`[20 / 37 / 4]`** | **`0.0015`** |
 
-- Per-deck `transfer` breakdown: `VampiricBloodlust` **85.7% vs 57.1%** (+28.6pp, 6/7 vs 4/7), `MercilessRage` **33.3% vs 16.7%** (+16.7pp, 2/6 vs 1/6), `FacelessMenace` **12.5% vs 0.0%** (+12.5pp, 1/8 vs 0/8), `AdaptiveEnchantment` 16.7% vs 33.3% (-16.7pp, 1/6 vs 2/6).
-- Final `iter_020` held-out validation metrics: `val_belief_acc = 85.23%` (6-dim opponent hand belief), `ar_top1_acc = 82.19%`, `val_seat_win_acc = 51.33%` (`val_v_gap = +0.4534`, `val_value_loss = 1.0552`), `mcts_kl = 0.2795`, `entropy = 1.0414`.
-- All 30+ `train`, 4 `dev`, and 4 `transfer` Commander decks have verified **0 deck and 0 commander overlap** (`tests/test_v8_upgrades.py`).
+### 2. Full 60-Iteration Dev Arena Trajectory (`GruulVehicles` + `SelesnyaAngels`, 15 Arenas `I04 → I60`)
 
----
+| Metric (Pooled Across All 15 Dev Arenas vs `PhaseAI VeryHard`) | Total H2H | Sweeps `[2-0 / 1-1 / 0-2]` | Peak Checkpoint | Significance |
+|---|:---:|:---:|:---:|:---:|
+| **`160-sim` Multi-World Belief-IS Gumbel MCTS** | **608 / 888 (68.5%)** | **`[175 / 258 / 11]`** (15.9:1 ratio) | `iter_036`: **45/60 (75.0%)** `p=0.0003` | **15 / 15 arenas individually `p <= 0.0225`** |
+| **`0-sim` Searchless Neural Policy (Pure Network)** | **481 / 876 (54.9%)** (`I36–I60`: **58.9%**) | **`[93 / 295 / 50]`** | `iter_036`: **42/60 (70.0%)** `[12/18/0]`, `p=0.0005` | Broke V11's `<=50%` searchless ceiling |
 
-## Highlights (What's New in `v0.3.0` / V8.2 Frontier)
-
-- **Any Format, 2–4 Players**: Native dynamic starting-life normalization (`20 / 25 / 30 / 40`), format-aware commander rules, multi-format `BeliefDeterminizer` & public history tracking, and `seat_alive`-masked 4-seat value heads that seamlessly collapse to exact 1v1 binary win prediction in 2-player games.
-- **Entity Transformer + Autoregressive Pointer + 6-Dim Belief Head (V8.2)**:
-  - Encodes strictly player-visible game state with zero hidden-information leakage (44-dim global + `3×26` public opponent state & turn-behavior clues + `64×80` visible entities with 24 core features, 24 AST ability channels, and 32-dim hybrid Oracle text embeddings).
-  - Unified autoregressive pointer covers priority spells, multi-target spells, modal/Spree choices, and combat attackers/blockers.
-  - **6-Dim Opponent Hand Belief Head** predicts `[counterspell, board_wipe, instant_removal, combat_trick_or_flash, combo_or_wincon, flood_or_screw]` purely from public information.
-  - **Suphx-Style Privileged Oracle Critic (Training-Only)**: Uses exact hidden hands strictly inside PyTorch offline training to denoise `Retrace(λ)` TD + AWR advantage targets and distill into the public value head — completely stripped from ONNX inference (`tests/test_v8_upgrades.py` static leakage audit).
-- **Open-Loop Belief-IS Gumbel MCTS**:
-  - **BeliefDeterminizer (`java/BeliefDeterminizer.java`)**: Determinizes hidden opponent hands inside simulation copies using the NN's public belief probabilities, color identity, and open mana (never inspecting real hidden cards).
-  - **Root Min-Max `sigma(Q)` Scaling + Closed-Loop `gumbel_c_scale` Controller**: Prevents late-stage MCTS bootstrap stagnation while preserving exact policy improvement signal.
-  - **Crackback Combat & Multi-Opponent Stack Lookahead**: Evaluates opponent crackback combat and multi-seat instant responses directly inside the Forge JVM via **C++ ONNX Runtime** (`java/OnnxV5Net.java`) with verified `< 1e-5` PyTorch ↔ Java numerical parity.
-  - **Playout Cap Randomization + PFSP League + Cross-Stage Value Gate**: Entropy-gated fast/full MCTS caps, AlphaStar-style Prioritized Fictitious Self-Play, and sliding-window value-gate protection.
-- **Low-RAM Streaming Replay Buffer (~5× Memory Reduction)**:
-  - Streams `.jsonl` / `.jsonl.gz` trajectories into compact `float16/int16` slots (~9 KB/sample), enabling 6–10 iteration sliding windows to train comfortably on a single 12 GB RAM / T4 GPU.
-- **Interactive Web Studio & Replay Inspector**:
-  - Local tabletop UI (`mtg-alphazero studio`) for live AI vs Forge / AI vs AI streaming, auto-syncing `v0.3.0` weights + dense Oracle embeddings from GitHub Releases, Moxfield / Archidekt / MTGGoldfish / `.dck` custom deck import, MCTS PV inspection, and standalone HTML replay export.
+- **Key V13 Algorithmic Highlights** (`configs/pioneer_v13_frontier.json`):
+  - **Pure MCTS + Reanalyze + VinePPO Policy Distillation** (`searchless_pg_weight = 0.0`, eliminating off-policy Anti-Pass collapse completely across 60 iterations).
+  - **Champion-Anchored Symmetric KL Regularization** (`ref_kl_source = "champion"`), **Muon + AdamW** optimizer with **Polyak EMA (`0.995`)**, **DeepSeek-style Auxiliary-Loss-Free MoE** (`6` experts / top-2 + shared FFN, `moe_ent ~ 0.992`).
+  - **Dual-GPU Concurrent Reanalyze** (GPU 0 Hybrid Self-Play `800 games/iter` || GPU 1 MuZero Reanalyze `220 games/iter`, `100%` natural completion achieved on 3 of the final 4 iterations).
+  - **Zero-Hardcoding Combo Emergence**: `IzzetPhoenix` graveyard-to-battlefield returns rose from `10.2%` (V11) to **`35.6%` (`47.6%` MCTS)**, return-to-hardcast improved from `1:7.62` to **`1:1.33`**, and non-mirror win rate jumps from `23.7%` (0 returns) to **`50.7%–68.8%`** (1+ returns).
+  - **25 Verified Pioneer Metagame Decks** bundled in [`decks/pioneer/`](decks/pioneer/) (10 train + 2 dev + 4 transfer + 9 newly added live-verified MTGGoldfish Pioneer archetypes).
 
 ---
 
-## Supported Formats
+### 2. `v0.3.0` — 4-Player Commander V8.2 Frontier (Forge JVM)
 
-Run `mtg-alphazero formats` to inspect all built-in presets:
-
-| Format Preset | Forge `GameType` | Players | Starting Life | Commander Zone | Example Config |
-|---|---|:---:|:---:|:---:|---|
-| `constructed` / `standard` / `modern` / `pioneer` / `legacy` / `vintage` / `pauper` | `Constructed` | 2 | 20 | No | [`configs/constructed_1v1.json`](configs/constructed_1v1.json) |
-| `commander` / `edh` | `Commander` | 4 | 40 | Yes (21 cmd dmg) | [`configs/commander_4p.json`](configs/commander_4p.json) / [`configs/v8.json`](configs/v8.json) |
-| `duel_commander` | `Commander` | 2 | 40 | Yes | `--format duel_commander --players 2` |
-| `commander_3p` | `Commander` | 3 | 40 | Yes | `--format commander_3p --players 3` |
-| `brawl` / `brawl_4p` | `Brawl` | 2 / 4 | 25 / 30 | Yes | `--format brawl` |
-| `oathbreaker` | `Oathbreaker` | 4 | 20 | Yes | `--format oathbreaker` |
-| `tiny_leaders` | `TinyLeaders` | 2 | 25 | Yes | `--format tiny_leaders` |
-| `constructed_4p` | `Constructed` | 4 | 20 | No | `--format constructed_4p` |
-
----
-
-## Training From Scratch or Fine-Tuning
-
-### 1. Requirements
-- **Python 3.10+** (PyTorch 2.2+, NumPy 1.26+)
-- **Java 17+** & **Maven 3.8+** (for building the Forge rules engine once)
-
-### 2. Train on 1v1 Constructed (Standard / Modern / Legacy / Pauper)
-Four classic 60-card starter decks (`MonoRedBurn`, `MonoGreenStompy`, `AzoriusControl`, `GolgariMidrange`) are bundled in [`decks/constructed/`](decks/constructed/):
+Ready-to-run **V8.2 Frontier (`iter_020`)** 4-player Commander weights remain published on [**GitHub Release `v0.3.0`**](https://github.com/ice-world/mtg-alphazero/releases/tag/v0.3.0) (`champion_v8_onnx.zip`, `champion.pt`, `oracle_text_dense32_int8.bin`, `SHA256SUMS.txt`):
 
 ```bash
-# Quick 1-minute smoke verification (teacher -> pretrain -> AlphaZero loop)
+# Install & build the Forge Java overlay once, then launch Local Web Studio
+mtg-alphazero setup
+mtg-alphazero studio
+```
+
+| Held-Out Commander Split (Blind Paired vs Forge Default) | Complete / Planned | V8.2 Frontier (Wilson 95% CI) | Forge Default (Wilson 95% CI) | Paired Delta (Boot 95% CI) |
+|---|:---:|:---:|:---:|:---:|
+| **`transfer` (4 unseen WotC precons)** | 27 / 32 | **10/27 (37.0%)** `[21.5%, 55.8%]` | 7/27 (25.9%) `[13.2%, 44.7%]` | **+11.1pp** `[-7.4, +29.6]pp` |
+| **Zero-Shot OOD (`Brenard_Moxfield`)** | 12 / 12 | **3/12 (25.0%)** `[8.9%, 53.2%]` | 0/12 (0.0%) `[0.0%, 24.3%]` | **+25.0pp** `[0.0, +50.0]pp` |
+| **Combined All Unseen (5 decks)** | **39 / 44** | **13/39 (33.3%)** `[20.6%, 49.0%]` | **7/39 (17.9%)** `[9.0%, 32.7%]` | **+15.4pp `[+2.6, +30.8]pp`** |
+
+---
+
+## Reproducing V13 Pioneer Training & Evaluation
+
+### 1. Evaluate `v0.4.0` Champion on Held-Out `transfer` Decks
+```bash
+mkdir -p weights/v13
+for f in champion.json champion_encoder.onnx champion_pointer.onnx; do
+  curl -L -o "weights/v13/$f" \
+    "https://github.com/ice-world/mtg-alphazero/releases/download/v0.4.0/$f"
+done
+
+mtg-alphazero phase-eval \
+  --config configs/pioneer_v13_frontier.json \
+  --candidate weights/v13/champion.json \
+  --baseline phase_ai \
+  --deck-split transfer \
+  --pairs-per-deck 16 \
+  --mcts-sims 160 \
+  --out-dir runs/eval_v13_transfer
+```
+
+### 2. Run / Resume Pioneer V13 AlphaZero Loop (Single or Dual GPU)
+```bash
+# Optional: warm-start directly from published v0.4.0 champion.pt
+curl -L -o weights/v13/champion.pt \
+  https://github.com/ice-world/mtg-alphazero/releases/download/v0.4.0/champion.pt
+
+mtg-alphazero phase-loop \
+  --config configs/pioneer_v13_frontier.json \
+  --run-dir runs/pioneer_v13 \
+  --init-checkpoint weights/v13/champion.pt \
+  --workers 16 --device cuda:0 --eval-transfer --resume
+```
+
+---
+
+## Multi-Format Support (Forge JVM Backend)
+
+Run `mtg-alphazero formats` to inspect all built-in Forge presets (`commander`, `constructed`, `standard`, `modern`, `pioneer`, `legacy`, `vintage`, `pauper`, `duel_commander`, `brawl`, `oathbreaker`, `tiny_leaders`):
+
+```bash
+# Quick 1v1 Constructed smoke test on Forge
 mtg-alphazero collect-teacher --config configs/smoke_1v1.json --out-dir runs/smoke_1v1/corpus --resume
 mtg-alphazero pretrain --config configs/smoke_1v1.json --corpus-dir runs/smoke_1v1/corpus --out-dir runs/smoke_1v1/pretrain
 mtg-alphazero loop --config configs/smoke_1v1.json --run-dir runs/smoke_1v1/az --init-checkpoint runs/smoke_1v1/pretrain/pretrain_v5.pt --resume
-
-# Full 1v1 Constructed training
-mtg-alphazero loop --config configs/constructed_1v1.json --run-dir runs/constructed_1v1 --resume
 ```
-
-### 3. Train on 4-Player Commander (EDH — V8.2 Frontier)
-50 Commander `.dck` decks with strict `train` / `dev` / `transfer` split isolation are included in [`decks/`](decks/):
-
-```bash
-# Stage 0: collect resumable Forge teacher corpus (.jsonl.gz) with V8 6-dim belief + 26-dim opp clues
-mtg-alphazero collect-teacher --config configs/v8.json --out-dir runs/edh_v8/corpus --resume
-
-# Stage 0: offline pretraining (BC + Value + Belief + Oracle Critic + AR Pointer) + Dev Arena gate
-mtg-alphazero pretrain --config configs/v8.json --corpus-dir runs/edh_v8/corpus --out-dir runs/edh_v8/pretrain --eval-dev-vs-forge
-
-# Stage 1-3: V8.2 Belief-IS-MCTS + PFSP League self-play -> GPU training -> Dev Arena
-mtg-alphazero loop --config configs/v8.json --run-dir runs/edh_v8/loop \
-  --init-checkpoint runs/edh_v8/pretrain/pretrain_v8.pt \
-  --anchor-corpus runs/edh_v8/corpus --resume
-```
-
-Or fine-tune directly from our published `champion.pt` (`v0.3.0` Release) with `--init-checkpoint weights/v8.2/champion.pt`!
-
-You can also train on Google Colab using [`notebooks/colab_train.ipynb`](notebooks/colab_train.ipynb).
-
----
-
-## Training Your Own Decks & Custom Formats
-
-1. Export any decklist as Forge `.dck` (or paste a Moxfield / Archidekt / MTGGoldfish decklist in Web Studio).
-2. Put your `.dck` files in a folder (e.g. `decks/my_modern_meta/`).
-3. Copy [`configs/constructed_1v1.json`](configs/constructed_1v1.json) (or [`configs/v8.json`](configs/v8.json)) and edit `"game"` + `"decks"`:
-   ```json
-   "game": { "format": "modern", "num_players": 2 },
-   "decks": {
-     "deck_dir": "decks/my_modern_meta",
-     "train": ["DeckA", "DeckB", "DeckC", "DeckD"],
-     "dev": ["DeckA", "DeckB"],
-     "transfer": ["DeckC", "DeckD"]
-   }
-   ```
-4. Override any format on the fly from the CLI with `--format`, `--players`, and `--deck-dir`:
-   ```bash
-   mtg-alphazero selfplay --config configs/constructed_1v1.json --format brawl --players 2 --deck-dir decks/my_brawl --run-dir runs/brawl --iter 1
-   ```
 
 ---
 
@@ -169,18 +155,17 @@ You can also train on Google Colab using [`notebooks/colab_train.ipynb`](noteboo
 
 ```text
 mtg-alphazero/
-├── configs/                # Multi-format & V8.2 Frontier presets (v8, commander_4p, constructed_1v1, smoke_1v1)
-├── decks/                  # 50 Commander .dck decks + decks/constructed/ 60-card starters
-├── checkpoints/            # Lightweight Oracle-text SVD vocab dictionaries (large weights on GitHub Releases)
-├── java/                   # Forge JVM AlphaZero driver, BeliefDeterminizer, Gumbel MCTS, ONNX Runtime & features
-├── patches/                # Pinned upstream Forge & Anvil patches
-├── notebooks/              # Google Colab training notebook
+├── configs/                # Pioneer V13 Frontier, V8.2 Commander & multi-format presets
+├── decks/                  # 25 verified Pioneer decks (decks/pioneer/) + 50 Commander & 60-card decks
+├── rust/phase_az/          # Native Rust phase.rs bridge: Gumbel IS-MCTS, Reanalyze, CUDA ONNX & play server
+├── java/                   # Forge JVM AlphaZero driver, BeliefDeterminizer, Gumbel MCTS & ONNX overlay
+├── patches/                # Pinned upstream Forge, Anvil, and phase.rs rule patches
+├── src/mtg_alphazero/      # PyTorch V11/V13 MoE Transformer, Muon trainer, ReplayBuffer, Arena, CLI & Studio
+├── docs/                   # V13 Pioneer report, architecture notes & machine-readable benchmark JSONs
+├── tests/                  # PyTorch↔Java/Rust parity, V8–V13 RL/model tests, leakage audits & Studio tests
 ├── scripts/                # Cross-platform Web Studio launcher
-├── src/mtg_alphazero/      # PyTorch V8.2 Transformer, Suphx Oracle Critic, streaming ReplayBuffer, Arena, CLI & Studio
-├── tests/                  # PyTorch↔Java parity, V8.2 upgrades, leakage audit, multi-format & Web Studio tests
-├── docs/                   # Architecture and design notes
 ├── LICENSE                 # GNU General Public License v3.0 (GPL-3.0)
-└── NOTICE                  # Upstream attributions & WotC Fan Content Policy
+└── NOTICE                  # Upstream attributions (Forge, phase.rs, BGE) & WotC Fan Content Policy
 ```
 
 ---
@@ -188,26 +173,29 @@ mtg-alphazero/
 ## Testing & Verification
 
 ```bash
-# Full fast unit suite (multi-format, V8.2 upgrades & leakage audit, streaming replay buffer, training step, Web Studio, ONNX parity)
-pytest -q tests/test_multiformat.py tests/test_training_step.py tests/test_web_studio.py tests/test_model_parity.py tests/test_v8_upgrades.py
+# Full fast Python unit suite (multi-format, V8–V13 model/RL/training, ONNX parity, Web Studio)
+pytest -q tests/test_multiformat.py tests/test_training_step.py tests/test_web_studio.py \
+  tests/test_model_parity.py tests/test_v11_model.py tests/test_v12_frontier.py tests/test_v13_frontier.py
 
-# End-to-end live Forge smoke tests (requires `mtg-alphazero setup` / `build`)
-pytest -q tests/test_forge_smoke.py
+# Native Rust phase_az unit tests (requires `mtg-alphazero phase-setup`)
+cargo test --manifest-path rust/phase_az/Cargo.toml
 ```
 
 ---
 
 ## 中文简介
 
-`mtg-alphazero` 是一个基于完整 **Forge 万智牌规则引擎（34,000+ 张牌）** 的开源 **AlphaZero + Open-Loop Belief-IS Gumbel MCTS + Entity Transformer** 训练框架，支持**任意万智牌赛制（2–4 人）**，现已发布 **`v0.3.0`（V8.2 Frontier）** 开源代码与 **4 人指挥官预训练公开权重**：
+`mtg-alphazero` 是一个面向**万智牌通用强化学习**的开源 **AlphaZero + Multi-World Belief-IS Gumbel MCTS + MoE Entity Transformer** 框架，坚持**零卡名特判、零套牌特判、零人工奖励塑形、零隐藏信息泄漏**，现已发布两大里程碑公开模型与数据集：
 
-- **V8.2 Frontier 核心升级**：新增 6 维对手手牌信念头 + 公共信息 `BeliefDeterminizer` 隐信息决定化、训练期特权 `Suphx Oracle Critic`（推理期零泄漏）、根节点 Min-Max `sigma(Q)` 自适应 Gumbel 缩放、反打战斗（Crackback）与多对手堆叠前瞻、PFSP 对手池与防错杀跨阶段价值门控。
-- **严格同手牌盲测表现（vs Forge Default）**：在 5 套从未参与训练与调参的未见套牌（4 套官方 `transfer` 预组 + 零样本 Moxfield 自组 `Brenard_Moxfield`）上达成 **33.3% vs 17.9%（+15.4pp，分层配对 Bootstrap 95% CI `[+2.6, +30.8]pp` 严格大于 0）**。
-- **开箱即用**：下载 [`v0.3.0` Release](https://github.com/ice-world/mtg-alphazero/releases/tag/v0.3.0) 中的 `champion_v8_onnx.zip` 与 `oracle_text_dense32_int8.bin`（或直接运行 `mtg-alphazero studio` 自动同步），即可在本地桌面 Web Studio 中导入 Moxfield / Archidekt 牌表实时对弈与复盘。
+- **`v0.4.0` — Pioneer V13 Frontier（原生 Rust `phase.rs` 引擎，60 轮自博弈完整收官）**：
+  - **零污染 Held-Out `transfer` 终评（4 套全程未见卡组，160-sim vs `PhaseAI VeryHard`）**：**`77/122 (63.1%)`**，Wilson 95% CI `[54.3%, 71.2%]`，`[2-0: 20, 1-1: 37, 0-2: 4]`，精确 McNemar **`p = 0.0015`**；其中 `MonoBlackDemons` (`71.9%`)、`SelesnyaAuras` (`71.9%`) 双双零被横扫，`JundSacrifice` 达 `64.3%`。
+  - **全程 15 轮 Dev Arena（`I04–I60`）**：`160-sim` 连续 **15/15 轮统计显著击败 PhaseAI**（合计 **`608/888 = 68.5%`**，`[175/258/11]`）；`0-sim` 纯神经网络直出彻底打破旧版 50% 天花板（后半程均胜 **`58.9%`**，卫冕冠军 `iter_036` 单轮高达 **`70.0%` 零被横扫**）。
+  - **完整模型与数据集公开**：[`v0.4.0` Release](https://github.com/ice-world/mtg-alphazero/releases/tag/v0.4.0) 提供卫冕冠军 `iter_036` 与收官 `iter_060` 的 ONNX/PyTorch 权重、Oracle 稠密文本表、全部 15 轮 Dev + `transfer` 评测数据以及 `iter_060` 自博弈/Reanalyze 二进制轨迹样本；运行 `mtg-alphazero phase-play` 即可自动拉取模型并在浏览器直接与 V13 对弈。
+- **`v0.3.0` — 4 人指挥官 V8.2 Frontier（Forge JVM 引擎）**：在 5 套未见指挥官套牌上达成 **`33.3% vs 17.9% (+15.4pp)`**，运行 `mtg-alphazero studio` 可一键试玩并导入 Moxfield / Archidekt 牌表。
 
 ---
 
 ## License & Disclaimer
 
-- Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full attributions to `Card-Forge/forge`, `Tyrathalis/forge`, and `Tyrathalis/anvil`.
+- Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full attributions to `Card-Forge/forge`, `Tyrathalis/forge`, `Tyrathalis/anvil`, `phase-rs/phase`, and `BAAI/bge-small-en-v1.5`.
 - *mtg-alphazero is unofficial Fan Content permitted under the Wizards of the Coast Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC.*

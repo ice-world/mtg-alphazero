@@ -144,20 +144,25 @@ def _normalize_card_name(raw: str, *, forge_dir: Path | None = None) -> str:
     return s
 
 
+def _is_constructed_format(game_format: str | None) -> bool:
+    return str(game_format or "").strip().lower() in ("pioneer", "constructed", "standard", "modern", "1v1")
+
+
 def parse_decklist_text(
     text: str,
     *,
     name: str | None = None,
     commander_override: list[str] | None = None,
+    game_format: str = "Commander",
 ) -> dict[str, Any]:
-    """Parse Moxfield, MTGO, Arena, Archidekt, or Forge `.dck` text into a structured Commander deck.
+    """Parse Moxfield, MTGO, Arena, MTGGoldfish, Archidekt, or Forge `.dck` text.
 
-    Supports:
-    - Forge `.dck` (`[metadata]`, `[Commander]`, `[Main]`)
-    - Moxfield plain text / MTGO export (`1 Sol Ring (CMR) 337 *F*`, `SIDEBOARD:` or `COMMANDER:` blocks)
-    - Explicit `# Commander`, `*CMDR*`, or `Commander:` headers
-    - Optional `commander_override` list of card names to explicitly designate commanders
+    Supports both:
+    - Commander (default): `[metadata]`, `[Commander]`, `[Main]`, singleton + 100-card checks.
+    - Constructed / Pioneer (`game_format="Constructed"` or `"pioneer"`): `[metadata]`, `[Main]`,
+      optional `[Sideboard]`, 60+ card + max-4-copy checks.
     """
+    is_constructed = _is_constructed_format(game_format)
     raw_lines = str(text or "").splitlines()
     detected_name = (name or "").strip()
     section = "main"
@@ -206,15 +211,15 @@ def parse_decklist_text(
         if not card or qty <= 0:
             continue
 
-        if is_cmd_inline or section == "commander":
+        if not is_constructed and (is_cmd_inline or section == "commander"):
             commanders.append((qty, card))
         elif is_sb_prefix or section == "sideboard":
             sideboard.append((qty, card))
         else:
             main.append((qty, card))
 
-    # Moxfield MTGO export heuristic: if no explicit [Commander] section, a 1-2 card SIDEBOARD is the Commander!
-    if not commanders and sideboard and sum(q for q, _ in sideboard) <= 2:
+    # Moxfield MTGO export heuristic (Commander ONLY): a 1-2 card SIDEBOARD is the Commander!
+    if not is_constructed and not commanders and sideboard and sum(q for q, _ in sideboard) <= 2:
         commanders = list(sideboard)
         sideboard = []
 
@@ -234,9 +239,10 @@ def parse_decklist_text(
 
     commanders = _merge(commanders)
     main = _merge(main)
+    sideboard = _merge(sideboard)
 
-    # Apply explicit commander override if provided (moves those cards from main -> commander)
-    if commander_override:
+    # Apply explicit commander override if provided (Commander only)
+    if not is_constructed and commander_override:
         ov_lower = {c.strip().lower() for c in commander_override if c.strip()}
         all_cards = _merge(commanders + main)
         new_cmd: list[tuple[int, str]] = []
@@ -252,57 +258,84 @@ def parse_decklist_text(
             commanders = new_cmd
             main = new_main
 
-    # Fallback: if still no commander but user pasted 100 cards with no headers, treat first single-copy card as candidate warning
     warnings: list[str] = []
-    if not commanders:
-        warnings.append("未检测到明确标记的指挥官（Commander）。请在下方指定指挥官或在清单中使用 [Commander] 区块。")
-
     cmd_count = sum(q for q, _ in commanders)
     main_count = sum(q for q, _ in main)
-    total = cmd_count + main_count
+    sb_count = sum(q for q, _ in sideboard)
+    total = main_count if is_constructed else (cmd_count + main_count)
 
-    if cmd_count > 2:
-        warnings.append(f"指挥官数量为 {cmd_count} 张（标准 EDH 应为 1 张，拍档为 2 张）。")
-    if total != 100:
-        warnings.append(f"套牌总张数为 {total} 张（标准指挥官应为 100 张：1 指挥官 + 99 主牌）。")
-
-    # Singleton check
-    combined_counts: dict[str, tuple[int, str]] = {}
-    for q, c in commanders + main:
-        k = c.lower()
-        prev_q = combined_counts[k][0] if k in combined_counts else 0
-        combined_counts[k] = (prev_q + q, c)
-    dups = [
-        f"{c} (×{q})"
-        for k, (q, c) in combined_counts.items()
-        if q > 1 and k not in BASIC_AND_UNLIMITED_CARDS
-    ]
-    if dups:
-        warnings.append("检测到非基本地重复张数：" + ", ".join(dups[:6]))
-
-    if not detected_name:
-        detected_name = commanders[0][1].split(",")[0].strip() if commanders else "CustomCommander"
-
-    deck_id = sanitize_deck_id(detected_name)
-    dck_lines = [
-        "[metadata]",
-        f"Name={deck_id}",
-        "[Commander]",
-        *[f"{q} {c}" for q, c in commanders],
-        "[Main]",
-        *[f"{q} {c}" for q, c in main],
-    ]
-    dck_text = "\n".join(dck_lines) + "\n"
+    if is_constructed:
+        if main_count < 60:
+            warnings.append(f"主牌张数为 {main_count} 张（先驱 1v1 构筑要求主牌至少 60 张）。")
+        combined_counts: dict[str, tuple[int, str]] = {}
+        for q, c in main + sideboard:
+            k = c.lower()
+            prev_q = combined_counts[k][0] if k in combined_counts else 0
+            combined_counts[k] = (prev_q + q, c)
+        over4 = [
+            f"{c} (×{q})"
+            for k, (q, c) in combined_counts.items()
+            if q > 4 and k not in BASIC_AND_UNLIMITED_CARDS
+        ]
+        if over4:
+            warnings.append("检测到非基本地超过 4 张上限：" + ", ".join(over4[:6]))
+        if not detected_name:
+            detected_name = "CustomPioneer"
+        deck_id = sanitize_deck_id(detected_name)
+        dck_lines = [
+            "[metadata]",
+            f"Name={deck_id}",
+            "[Main]",
+            *[f"{q} {c}" for q, c in main],
+        ]
+        if sideboard:
+            dck_lines += ["[Sideboard]", *[f"{q} {c}" for q, c in sideboard]]
+        dck_text = "\n".join(dck_lines) + "\n"
+        valid_struct = main_count >= 1
+    else:
+        if not commanders:
+            warnings.append("未检测到明确标记的指挥官（Commander）。请在下方指定指挥官或在清单中使用 [Commander] 区块。")
+        if cmd_count > 2:
+            warnings.append(f"指挥官数量为 {cmd_count} 张（标准 EDH 应为 1 张，拍档为 2 张）。")
+        if total != 100:
+            warnings.append(f"套牌总张数为 {total} 张（标准指挥官应为 100 张：1 指挥官 + 99 主牌）。")
+        combined_counts = {}
+        for q, c in commanders + main:
+            k = c.lower()
+            prev_q = combined_counts[k][0] if k in combined_counts else 0
+            combined_counts[k] = (prev_q + q, c)
+        dups = [
+            f"{c} (×{q})"
+            for k, (q, c) in combined_counts.items()
+            if q > 1 and k not in BASIC_AND_UNLIMITED_CARDS
+        ]
+        if dups:
+            warnings.append("检测到非基本地重复张数：" + ", ".join(dups[:6]))
+        if not detected_name:
+            detected_name = commanders[0][1].split(",")[0].strip() if commanders else "CustomCommander"
+        deck_id = sanitize_deck_id(detected_name)
+        dck_lines = [
+            "[metadata]",
+            f"Name={deck_id}",
+            "[Commander]",
+            *[f"{q} {c}" for q, c in commanders],
+            "[Main]",
+            *[f"{q} {c}" for q, c in main],
+        ]
+        dck_text = "\n".join(dck_lines) + "\n"
+        valid_struct = cmd_count >= 1 and main_count >= 1
 
     return {
         "id": deck_id,
         "display_name": detected_name,
+        "format": "Constructed" if is_constructed else "Commander",
         "commanders": [c for _, c in commanders],
         "commander_count": cmd_count,
         "main_count": main_count,
+        "sideboard_count": sb_count,
         "total_count": total,
         "warnings": warnings,
-        "valid_structure": cmd_count >= 1 and main_count >= 1,
+        "valid_structure": valid_struct,
         "dck_text": dck_text,
         "cards_preview": [c for _, c in (commanders + main)[:120]],
     }
@@ -411,18 +444,69 @@ def fetch_deck_from_url(url: str, *, timeout_sec: float = 10.0) -> dict[str, Any
     }
 
 
-def _inspect_dck_file(dck_path: Path, split_label: str, is_custom: bool) -> dict[str, Any]:
-    parsed = parse_decklist_text(dck_path.read_text(encoding="utf-8", errors="replace"), name=dck_path.stem)
-    return {
+def _resolve_format_dirs(
+    game_format: str = "Commander",
+    *,
+    builtin_dir: Path | None = None,
+    custom_dir: Path | None = None,
+    config_path: Path | None = None,
+) -> tuple[Path, Path, Path, bool]:
+    is_constructed = _is_constructed_format(game_format)
+    b_dir = (builtin_dir or (REPO_ROOT / ("decks/pioneer" if is_constructed else "decks"))).resolve()
+    base_c = (custom_dir or DEFAULT_CUSTOM_DECKS_DIR).resolve()
+    c_dir = (base_c / "pioneer").resolve() if is_constructed else base_c
+    cfg_file = (config_path or (REPO_ROOT / "configs" / ("pioneer_v9.json" if is_constructed else "default.json"))).resolve()
+    return b_dir, c_dir, cfg_file, is_constructed
+
+
+_PIONEER_TIER_MAP: dict[str, str] = {
+    "RakdosDemons": "T1",
+    "IzzetPhoenix": "T1",
+    "MonoBlackDemons": "T1",
+    "RedDeckWins": "T1",
+    "MonoGreenDevotion": "T2",
+    "GruulVehicles": "T2",
+    "SelesnyaAngels": "T2",
+    "AzoriusControl": "T2",
+    "JundSacrifice": "T2",
+    "GolgariMidrange": "T2",
+    "AbzanGreasefang": "T2",
+    "BorosConvoke": "T2",
+    "DimirControl": "T3",
+    "AzoriusSpirits": "T3",
+    "MonoWhiteHumans": "T3",
+    "SelesnyaAuras": "T3",
+}
+
+
+def _inspect_dck_file(
+    dck_path: Path,
+    split_label: str,
+    is_custom: bool,
+    *,
+    game_format: str = "Commander",
+) -> dict[str, Any]:
+    is_constructed = _is_constructed_format(game_format)
+    parsed = parse_decklist_text(
+        dck_path.read_text(encoding="utf-8", errors="replace"),
+        name=dck_path.stem,
+        game_format=game_format,
+    )
+    out = {
         "id": dck_path.stem,
         "display_name": parsed["display_name"],
+        "format": "Constructed" if is_constructed else "Commander",
         "split": split_label,
         "is_custom": is_custom,
         "commanders": parsed["commanders"],
         "total_count": parsed["total_count"],
+        "sideboard_count": parsed.get("sideboard_count", 0),
         "warnings": parsed["warnings"],
         "path": str(dck_path.resolve()),
     }
+    if is_constructed and dck_path.stem in _PIONEER_TIER_MAP:
+        out["tier"] = _PIONEER_TIER_MAP[dck_path.stem]
+    return out
 
 
 def list_all_decks(
@@ -430,11 +514,15 @@ def list_all_decks(
     builtin_dir: Path | None = None,
     custom_dir: Path | None = None,
     config_path: Path | None = None,
+    game_format: str = "Commander",
 ) -> list[dict[str, Any]]:
-    """List all 38 built-in precons (tagged train/dev/transfer) plus user-imported custom decks."""
-    b_dir = (builtin_dir or (REPO_ROOT / "decks")).resolve()
-    c_dir = (custom_dir or DEFAULT_CUSTOM_DECKS_DIR).resolve()
-    cfg_file = (config_path or (REPO_ROOT / "configs" / "default.json")).resolve()
+    """List built-in decks (tagged train/dev/transfer) plus user-imported custom decks for Commander or Pioneer."""
+    b_dir, c_dir, cfg_file, is_constructed = _resolve_format_dirs(
+        game_format,
+        builtin_dir=builtin_dir,
+        custom_dir=custom_dir,
+        config_path=config_path,
+    )
 
     split_by_name: dict[str, str] = {}
     if cfg_file.is_file():
@@ -449,14 +537,14 @@ def list_all_decks(
     out: list[dict[str, Any]] = []
     if c_dir.is_dir():
         for p in sorted(c_dir.glob("*.dck")):
-            out.append(_inspect_dck_file(p, "custom", True))
+            out.append(_inspect_dck_file(p, "custom", True, game_format=game_format))
 
     if b_dir.is_dir():
         for p in sorted(b_dir.glob("*.dck")):
-            sp = split_by_name.get(p.stem, "precon")
-            out.append(_inspect_dck_file(p, sp, False))
+            sp = split_by_name.get(p.stem, "pioneer" if is_constructed else "precon")
+            out.append(_inspect_dck_file(p, sp, False, game_format=game_format))
 
-    order = {"custom": 0, "dev": 1, "train": 2, "transfer": 3, "precon": 4}
+    order = {"custom": 0, "dev": 1, "train": 2, "transfer": 3, "pioneer": 4, "precon": 4}
     out.sort(key=lambda d: (order.get(d["split"], 9), d["id"].lower()))
     return out
 
@@ -467,31 +555,44 @@ def save_custom_deck(
     name: str | None = None,
     commander_override: list[str] | None = None,
     custom_dir: Path | None = None,
+    game_format: str = "Commander",
 ) -> dict[str, Any]:
-    """Parse & persist a user-imported Commander deck as a Forge `.dck` inside `.runtime/studio_decks`."""
-    parsed = parse_decklist_text(text, name=name, commander_override=commander_override)
+    """Parse & persist a user-imported deck as a Forge `.dck` inside `.runtime/studio_decks`."""
+    b_dir, c_dir, _, is_constructed = _resolve_format_dirs(game_format, custom_dir=custom_dir)
+    parsed = parse_decklist_text(
+        text,
+        name=name,
+        commander_override=commander_override,
+        game_format=game_format,
+    )
     if not parsed["valid_structure"]:
+        if is_constructed:
+            raise ValueError("先驱 1v1 套牌必须至少包含 1 张主牌。" + (" ".join(parsed["warnings"])))
         raise ValueError("套牌必须至少包含 1 张指挥官和 1 张主牌。" + (" ".join(parsed["warnings"])))
-    c_dir = (custom_dir or DEFAULT_CUSTOM_DECKS_DIR).resolve()
     c_dir.mkdir(parents=True, exist_ok=True)
-    # Prevent colliding with a built-in precon filename
+    # Prevent colliding with a built-in deck filename
     orig_id = parsed["id"]
     deck_id = orig_id
-    if (REPO_ROOT / "decks" / f"{deck_id}.dck").is_file():
+    if (b_dir / f"{deck_id}.dck").is_file():
         deck_id = f"Custom_{deck_id}"
         parsed["id"] = deck_id
         parsed["dck_text"] = parsed["dck_text"].replace(f"Name={orig_id}", f"Name={deck_id}", 1)
     out_path = c_dir / f"{deck_id}.dck"
     out_path.write_text(parsed["dck_text"], encoding="utf-8")
-    meta = _inspect_dck_file(out_path, "custom", True)
+    meta = _inspect_dck_file(out_path, "custom", True, game_format=game_format)
     meta["warnings"] = parsed["warnings"]
     return meta
 
 
-def delete_custom_deck(deck_id: str, *, custom_dir: Path | None = None) -> bool:
-    """Delete a user-imported custom `.dck` deck (never touches built-in repo precons)."""
+def delete_custom_deck(
+    deck_id: str,
+    *,
+    custom_dir: Path | None = None,
+    game_format: str = "Commander",
+) -> bool:
+    """Delete a user-imported custom `.dck` deck (never touches built-in repo decks)."""
     safe = sanitize_deck_id(deck_id)
-    c_dir = (custom_dir or DEFAULT_CUSTOM_DECKS_DIR).resolve()
+    _, c_dir, _, _ = _resolve_format_dirs(game_format, custom_dir=custom_dir)
     target = (c_dir / f"{safe}.dck").resolve()
     if target.parent != c_dir or not target.is_file():
         return False
@@ -523,10 +624,10 @@ def stage_pod_decks(
     builtin_dir: Path | None = None,
     custom_dir: Path | None = None,
     forge_dir: Path | None = None,
+    game_format: str = "Commander",
 ) -> Path:
-    """Copy the 4 pod `.dck` files into a unified staging dir for Forge's `-Danvil.deckdir`."""
-    b_dir = (builtin_dir or (REPO_ROOT / "decks")).resolve()
-    c_dir = (custom_dir or DEFAULT_CUSTOM_DECKS_DIR).resolve()
+    """Copy the pod `.dck` files into a unified staging dir for Forge's `-Danvil.deckdir`."""
+    b_dir, c_dir, _, _ = _resolve_format_dirs(game_format, builtin_dir=builtin_dir, custom_dir=custom_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
     for did in pod_deck_ids:
         safe = sanitize_deck_id(did)
@@ -549,25 +650,42 @@ def validate_deck_with_forge(
     builtin_dir: Path | None = None,
     custom_dir: Path | None = None,
     timeout_sec: int = 45,
+    game_format: str = "Commander",
 ) -> dict[str, Any]:
     """Run Forge `-Daz.preflight` on one deck to verify all card names resolve cleanly in Forge."""
     args_file = JAVA_DIR / "java.args"
     if not args_file.is_file():
         return {"ok": False, "error": "Java overlay 未编译（缺少 java/java.args），请先运行 `mtg-alphazero build`。"}
-    c_dir = (custom_dir or DEFAULT_CUSTOM_DECKS_DIR).resolve()
+    _, c_dir, _, is_constructed = _resolve_format_dirs(game_format, builtin_dir=builtin_dir, custom_dir=custom_dir)
     tmp_stage = c_dir / "_preflight"
     if tmp_stage.exists():
         shutil.rmtree(tmp_stage, ignore_errors=True)
-    stage_pod_decks([deck_id], tmp_stage, builtin_dir=builtin_dir, custom_dir=c_dir, forge_dir=forge_dir)
+    stage_pod_decks(
+        [deck_id],
+        tmp_stage,
+        builtin_dir=builtin_dir,
+        custom_dir=custom_dir,
+        forge_dir=forge_dir,
+        game_format=game_format,
+    )
     safe = sanitize_deck_id(deck_id)
     stem = safe if (c_dir / f"{safe}.dck").is_file() else deck_id
     cmd = forge_java_base_cmd(args_file, tmp_stage, heap_mb=1024, active_cpus=1)
+    n_seats = 2 if is_constructed else 4
+    forge_fmt = "Constructed" if is_constructed else "Commander"
     cmd += [
         f"-Daz.preflight={stem}",
         "forge.view.Main",
         "anvil",
-        "-d", f"{stem}.dck", f"{stem}.dck", f"{stem}.dck", f"{stem}.dck",
-        "-f", "Commander", "-range", "0", "1", "-s", "1",
+        "-d",
+        *[f"{stem}.dck" for _ in range(n_seats)],
+        "-f",
+        forge_fmt,
+        "-range",
+        "0",
+        "1",
+        "-s",
+        "1",
     ]
     try:
         res = subprocess.run(

@@ -1,3 +1,3 @@
-"""AlphaZero + Cross-Combat PUCT MCTS framework for 4-player EDH on Forge."""
+"""MTG AlphaZero: multi-format AlphaZero + Open-Loop Gumbel IS-MCTS framework."""
 
-__version__ = "0.1.0"
+__version__ = "0.4.0"
